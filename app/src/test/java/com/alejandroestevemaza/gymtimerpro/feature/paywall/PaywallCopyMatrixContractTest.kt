@@ -5,6 +5,8 @@ import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallPlanDefa
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallPresentationRequest
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallSecondaryAction
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.copySpec
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPurchaseError
+import com.alejandroestevemaza.gymtimerpro.feature.paywall.ui.PaywallUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -12,6 +14,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PaywallCopyMatrixContractTest {
+
+    @Test
+    fun `cancelled checkout is nonmodal while payment failures still surface`() {
+        val state = PaywallUiState(PaywallPresentationRequest(PaywallInfoLevel.Standard, 16, 16))
+        val cancelled = state.copy(purchaseError = PremiumPurchaseError.UserCancelled)
+        assertEquals(PremiumPurchaseError.UserCancelled, cancelled.purchaseError)
+        assertNull(cancelled.modalPurchaseError)
+        assertEquals(PremiumPurchaseError.Unknown,
+            state.copy(purchaseError = PremiumPurchaseError.Unknown).modalPurchaseError)
+    }
 
     @Test
     fun `copy matrix covers all info levels below and at the daily limit`() {

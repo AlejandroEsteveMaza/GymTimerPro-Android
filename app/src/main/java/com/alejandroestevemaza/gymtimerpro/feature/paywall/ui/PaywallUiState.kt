@@ -16,4 +16,7 @@ data class PaywallUiState(
     val showRestoreInfo: Boolean = false,
     val catalogStatus: PremiumCatalogStatus = PremiumCatalogStatus.Loading,
     val checkoutBlocked: Boolean = false,
-)
+) {
+    internal val modalPurchaseError: PremiumPurchaseError?
+        get() = purchaseError?.takeUnless { it == PremiumPurchaseError.UserCancelled }
+}

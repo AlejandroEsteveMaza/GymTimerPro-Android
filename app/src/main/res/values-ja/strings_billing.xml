@@ -5,7 +5,7 @@
     <string name="pro_subscribe">登録する</string>
     <string name="pro_start_trial">無料トライアルを開始</string>
     <string name="pro_renewal">Google Playで解約するまで、%2$sごとに%1$sで自動更新されます。</string>
-    <string name="pro_intro_price">最初の%3$d請求期間は、%2$sごとに%1$sです。</string>
+    <string name="pro_intro_price">この料金は%3$d請求期間に適用され、%2$sごとに%1$sです。</string>
     <string name="pro_annual_savings">通常料金で比較して%1$sお得</string>
     <string name="pro_catalog_partial">一部のプランのみご利用いただけます。</string>
     <string name="pro_connection_error">Google Playでの確認を完了できませんでした。もう一度お試しください。</string>

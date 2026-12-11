@@ -2,6 +2,7 @@ package com.alejandroestevemaza.gymtimerpro.data.preferences
 
 import android.app.Activity
 import android.content.Context
+import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
@@ -105,6 +106,7 @@ class BillingPremiumStateRepository internal constructor(
     private val observedPending = MutableStateFlow(false)
     private val verifiedOwnership = MutableStateFlow<Pair<Boolean, Long>?>(null)
     private var ownershipRevision = 0L // Guarded by reconciliationMutex.
+    private var appliedOwnershipRevision = 0L
     private var catalogLoadedAt = 0L
     private var entries = emptyMap<String, Pair<ProductDetails, PremiumProduct>>()
     private var pendingPurchaseResult: CompletableDeferred<PremiumPurchaseResult>? = null
@@ -215,18 +217,6 @@ class BillingPremiumStateRepository internal constructor(
         }
 
         val deferred = CompletableDeferred<PremiumPurchaseResult>()
-        val previousDeferred = pendingPurchaseMutex.withLock {
-            val current = pendingPurchaseResult
-            if (current == null) {
-                pendingPurchaseResult = deferred
-                mutableCheckoutBlocked.value = true
-            }
-            current
-        }
-        if (previousDeferred != null) {
-            return PremiumPurchaseResult.Failure(PremiumPurchaseError.Reconciling)
-        }
-
         val billingFlowParams = BillingFlowParams.newBuilder()
             .setProductDetailsParamsList(
                 listOf(
@@ -239,7 +229,13 @@ class BillingPremiumStateRepository internal constructor(
             .build()
 
         val launchResult = try {
-            billingClient.launchBillingFlow(activity, billingFlowParams)
+            pendingPurchaseMutex.withLock {
+                if (observedPending.value) return PremiumPurchaseResult.Failure(PremiumPurchaseError.Pending)
+                if (pendingPurchaseResult != null) return PremiumPurchaseResult.Failure(PremiumPurchaseError.Reconciling)
+                pendingPurchaseResult = deferred
+                mutableCheckoutBlocked.value = true
+                billingClient.launchBillingFlow(activity, billingFlowParams)
+            }
         } catch (_: IllegalStateException) {
             // A thrown launch does not prove that Play left no transaction.
             repositoryScope.launch { refreshOwnedPurchases() }
@@ -311,7 +307,7 @@ class BillingPremiumStateRepository internal constructor(
         val confirmed = premiumPurchases.filter { it.isConfirmedPremium() }
         if (confirmed.isEmpty()) {
             if (premiumPurchases.any { it.isPendingPremium() }) {
-                ownershipRevision++
+                appliedOwnershipRevision = ++ownershipRevision
                 pendingPurchaseMutex.withLock {
                     observedPending.value = true
                     mutableCheckoutBlocked.value = true
@@ -320,7 +316,7 @@ class BillingPremiumStateRepository internal constructor(
             }
             return@withLock PremiumPurchaseResult.Failure(PremiumPurchaseError.FailedVerification)
         }
-        ownershipRevision++
+        appliedOwnershipRevision = ++ownershipRevision
         acknowledgementMutex.withLock {
             confirmed.forEach { purchase ->
                 if (purchase.purchaseToken !in activePurchases) deferredAcknowledgements -= purchase.purchaseToken
@@ -416,7 +412,9 @@ class BillingPremiumStateRepository internal constructor(
         val revision = reconciliationMutex.withLock { ++ownershipRevision }
         val purchases = queryCurrentPurchases() ?: return null
         return reconciliationMutex.withLock {
-            if (revision != ownershipRevision) return@withLock null
+            // Only a newer successfully applied observation supersedes this response.
+            if (revision < appliedOwnershipRevision) return@withLock null
+            appliedOwnershipRevision = revision
             val activePremiumPurchases = purchases.filter { it.isConfirmedPremium() }
             acknowledgementMutex.withLock {
                 val previousTokens = activePurchases.keys.toSet()
@@ -494,7 +492,10 @@ class BillingPremiumStateRepository internal constructor(
                     if (token in acknowledgedTokens) return true
                     if (activePurchases[token]?.isConfirmedPremium() != true) return false
                 }
-                acknowledgeOnce(token)
+                withTimeoutOrNull(BILLING_REQUEST_MILLIS) { acknowledgeOnce(token) } ?: run {
+                    Log.w("RepBuzzBilling", "Acknowledgment callback timed out; deferring to a fresh ownership check.")
+                    return false
+                }
             }
                 else BillingResult.newBuilder()
                     .setResponseCode(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED).build()

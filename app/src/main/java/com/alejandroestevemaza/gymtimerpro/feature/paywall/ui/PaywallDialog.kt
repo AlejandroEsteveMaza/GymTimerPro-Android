@@ -129,16 +129,16 @@ private fun PaywallDialogContent(
 ) {
     val copySpec = uiState.request.infoLevel.copySpec()
 
-    if (uiState.purchaseError != null) {
+    uiState.modalPurchaseError?.let { error ->
         AlertDialog(
             onDismissRequest = onDismissError,
             title = {
-                val info = uiState.purchaseError in setOf(
-                    PremiumPurchaseError.Reconciling, PremiumPurchaseError.Pending, PremiumPurchaseError.UserCancelled,
+                val info = error in setOf(
+                    PremiumPurchaseError.Reconciling, PremiumPurchaseError.Pending,
                 )
                 Text(stringResource(if (info) R.string.paywall_info_title else R.string.paywall_error_title))
             },
-            text = { Text(text = stringResource(uiState.purchaseError.messageRes())) },
+            text = { Text(text = stringResource(error.messageRes())) },
             confirmButton = {
                 TextButton(onClick = onDismissError) {
                     Text(text = stringResource(R.string.common_ok))
@@ -596,6 +596,9 @@ private fun PaywallActions(
         }
         if (uiState.checkoutBlocked && !uiState.isProcessing) {
             PaywallTermsLine(stringResource(R.string.pro_purchase_reconciling))
+        }
+        if (uiState.purchaseError == PremiumPurchaseError.UserCancelled) {
+            PaywallTermsLine(stringResource(R.string.paywall_error_user_cancelled))
         }
 
         if (copySpec.ctaSecondaryRes != null) {

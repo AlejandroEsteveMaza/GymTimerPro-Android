@@ -28,6 +28,17 @@ class PaywallLocalizationContractTest {
     }
 
     @Test
+    fun `Japanese intro phase does not imply the first billing periods`() {
+        val file = File(resolveResDir(), "values-ja/strings_billing.xml")
+        val strings = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+            .parse(file).getElementsByTagName("string")
+        val phase = (0 until strings.length).map(strings::item)
+            .single { it.attributes.getNamedItem("name").nodeValue == "pro_intro_price" }.textContent
+        assertTrue(phase.startsWith("この料金は"))
+        assertTrue(!phase.contains("最初"))
+    }
+
+    @Test
     fun `all paywall locales contain the full keyset and critical auxiliary keys`() {
         val resDir = resolveResDir()
         val baseFile = File(resDir, "values/strings_paywall.xml")
