@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -91,6 +92,7 @@ class BillingPremiumStateRepository internal constructor(
     private val catalogMutex = Mutex()
     private val pendingPurchaseMutex = Mutex()
     private val reconciliationMutex = Mutex()
+    private val entitlementExpiryMutex = Mutex()
     private val acknowledgementMutex = Mutex()
     private val acknowledgementsInFlight = mutableSetOf<String>()
     private val acknowledgedTokens = mutableSetOf<String>()
@@ -126,14 +128,30 @@ class BillingPremiumStateRepository internal constructor(
         verified ?: ((cached[PreferencesKeys.cachedIsPro] == true) to
             (cached[PreferencesKeys.proVerifiedAtMillis] ?: 0L))
     }.transformLatest { (owns, verifiedAt) ->
-        val age = nowMillis() - verifiedAt
-        val valid = owns && verifiedAt > 0 && age in 0 until OFFLINE_PRO_MILLIS
-        emit(valid)
-        if (valid) {
-            delay(OFFLINE_PRO_MILLIS - age)
+        if (!owns || verifiedAt <= 0) {
             emit(false)
+            return@transformLatest
         }
+        val age = nowMillis() - verifiedAt
+        if (age in 0 until OFFLINE_PRO_MILLIS) {
+            emit(true)
+            delay(OFFLINE_PRO_MILLIS - age)
+        }
+        // A new verified snapshot cancels this transform. Keep the bounded Play check
+        // in repositoryScope so its cache write and acknowledgment can still finish.
+        emit(repositoryScope.async { reverifyExpiredEntitlement() }.await())
     }.distinctUntilChanged()
+
+    private suspend fun reverifyExpiredEntitlement(): Boolean = entitlementExpiryMutex.withLock {
+        fun currentDecision(): Boolean? = verifiedOwnership.value?.let { (owned, verifiedAt) ->
+            when {
+                !owned -> false
+                nowMillis() - verifiedAt in 0 until OFFLINE_PRO_MILLIS -> true
+                else -> null
+            }
+        }
+        currentDecision() ?: refreshOwnedPurchases() ?: currentDecision() ?: false
+    }
 
     override val productsById: StateFlow<Map<String, PremiumProduct>> = mutableProductsById.asStateFlow()
     override val isLoading: StateFlow<Boolean> = mutableIsLoading.asStateFlow()
@@ -228,13 +246,16 @@ class BillingPremiumStateRepository internal constructor(
             return PremiumPurchaseResult.Failure(PremiumPurchaseError.Reconciling)
         }
         if (launchResult.responseCode != BillingClient.BillingResponseCode.OK) {
+            // An immediate non-OK result did not launch a new Play UI. Only an
+            // accepted launch with an unknown callback outcome retains its waiter.
+            clearPendingPurchaseResult(deferred)
             if (launchResult.responseCode == BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED) {
                 return when (refreshOwnedPurchases()) {
                     true -> PremiumPurchaseResult.Success
-                    false, null -> PremiumPurchaseResult.Failure(PremiumPurchaseError.Reconciling)
+                    false -> PremiumPurchaseResult.Failure(PremiumPurchaseError.ProductUnavailable)
+                    null -> PremiumPurchaseResult.Failure(PremiumPurchaseError.ConnectionUnavailable)
                 }
             }
-            clearPendingPurchaseResult(deferred)
             return PremiumPurchaseResult.Failure(mapResponseCode(launchResult.responseCode))
         }
 

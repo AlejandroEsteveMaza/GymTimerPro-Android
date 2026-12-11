@@ -184,6 +184,35 @@ class BillingPremiumStateRepositoryTest {
     }
 
     @Test
+    fun `already owned rejection does not strand checkout after restore verifies absence`() = runBlocking {
+        val f = fixture()
+        f.idle()
+        f.client.launchCode = BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED
+        f.client.queryCode = BillingClient.BillingResponseCode.NETWORK_ERROR
+        assertTrue(f.repository.purchase(Activity(), PaywallPlanDefaults.yearlyProductId) is PremiumPurchaseResult.Failure)
+        f.client.queryCode = BillingClient.BillingResponseCode.OK
+        assertEquals(PremiumRestoreResult.NothingToRestore, f.repository.restorePurchases())
+        assertFalse(f.repository.checkoutBlocked.value)
+        f.client.launchCode = BillingClient.BillingResponseCode.OK
+        f.client.owned = listOf(purchase())
+        assertEquals(PremiumPurchaseResult.Success,
+            f.repository.purchase(Activity(), PaywallPlanDefaults.yearlyProductId))
+        assertEquals(2, f.client.launchCount)
+    }
+
+    @Test
+    fun `revalidating an expired cache retains Pro while Play still confirms ownership`() = runBlocking {
+        val f = fixture(listOf(purchase(acknowledged = true)))
+        f.idle()
+        assertTrue(f.repository.isPro.first())
+        f.now += 24 * 60 * 60 * 1_000L
+        assertTrue(f.repository.isPro.first())
+        f.client.owned = emptyList()
+        f.now += 24 * 60 * 60 * 1_000L
+        assertFalse(f.repository.isPro.first())
+    }
+
+    @Test
     fun `an unresolved pending transaction is never acknowledged or relaunched`() = runBlocking {
         val f = fixture(listOf(purchase(pending = true)))
         f.idle()
@@ -699,6 +728,7 @@ private class ScriptedBillingClient(
     var planIds = listOf("premium-yearly")
     var catalogTokenSuffix = ""
     var listenerCode = BillingResponseCode.OK
+    var launchCode = BillingResponseCode.OK
     @Volatile var holdOwnershipQueries = false
     val heldOwnershipQueries = Channel<PurchasesResponseListener>(Channel.UNLIMITED)
     var emitOnLaunch = true
@@ -743,6 +773,7 @@ private class ScriptedBillingClient(
 
     override fun launchBillingFlow(activity: Activity, params: BillingFlowParams): BillingResult {
         launchCount++
+        if (launchCode != BillingResponseCode.OK) return result(launchCode)
         if (emitOnLaunch) listener.onPurchasesUpdated(result(listenerCode), owned)
         return result(BillingResponseCode.OK)
     }
