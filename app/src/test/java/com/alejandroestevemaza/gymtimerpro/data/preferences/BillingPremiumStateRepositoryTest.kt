@@ -1,0 +1,559 @@
+package com.alejandroestevemaza.gymtimerpro.data.preferences
+
+import android.app.Activity
+import android.app.Application
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPurchaseError
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPurchaseResult
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumRestoreResult
+import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallPlanDefaults
+import com.android.billingclient.api.*
+import java.io.IOException
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class BillingPremiumStateRepositoryTest {
+    private val fixtures = mutableListOf<Fixture>()
+
+    @After
+    fun tearDown() = runBlocking {
+        fixtures.forEach { it.close() }
+    }
+
+    @Test
+    fun `confirmed new purchase grants Pro and acknowledges successfully`() = runBlocking {
+        val f = fixture()
+        f.idle()
+        f.client.owned = listOf(purchase())
+        assertEquals(PremiumPurchaseResult.Success,
+            f.repository.purchase(Activity(), PaywallPlanDefaults.yearlyProductId))
+        f.idle()
+        assertTrue(f.repository.isPro.first())
+        assertEquals(1, f.client.tokens.size)
+        assertTrue(f.delays.tryReceive().isFailure)
+    }
+
+    @Test
+    fun `already acknowledged purchases restore without acknowledgment`() = runBlocking {
+        val f = fixture(listOf(purchase(acknowledged = true)))
+        f.idle()
+        assertEquals(PremiumRestoreResult.Restored, f.repository.restorePurchases())
+        f.idle()
+        assertTrue(f.repository.isPro.first())
+        assertTrue(f.client.tokens.isEmpty())
+    }
+
+    @Test
+    fun `pending and unrelated products never grant Pro or acknowledge`() = runBlocking {
+        val f = fixture(listOf(purchase(pending = true), purchase(product = "unrelated")))
+        f.idle()
+        f.client.emit(f.client.owned)
+        f.idle()
+        assertFalse(f.repository.isPro.first())
+        assertTrue(f.client.tokens.isEmpty())
+        assertEquals(PremiumRestoreResult.NothingToRestore, f.repository.restorePurchases())
+    }
+
+    @Test
+    fun `pending purchase callback reports pending rather than success`() = runBlocking {
+        val f = fixture()
+        f.idle()
+        f.client.owned = listOf(purchase(pending = true))
+        assertEquals(PremiumPurchaseResult.Failure(PremiumPurchaseError.Pending),
+            f.repository.purchase(Activity(), PaywallPlanDefaults.yearlyProductId))
+        f.idle()
+        assertFalse(f.repository.isPro.first())
+        assertTrue(f.client.tokens.isEmpty())
+    }
+
+    @Test
+    fun `pending purchase is processed only after Play confirms it`() = runBlocking {
+        val f = fixture(listOf(purchase(pending = true)))
+        f.idle()
+        assertFalse(f.repository.isPro.first())
+        f.client.owned = listOf(purchase())
+        f.repository.refresh()
+        f.idle()
+        assertTrue(f.repository.isPro.first())
+        assertEquals(1, f.client.tokens.size)
+    }
+
+    @Test
+    fun `purchase success does not wait for acknowledgment network completion`() = runBlocking {
+        val f = fixture(holdAcknowledgments = true)
+        f.idle()
+        f.client.owned = listOf(purchase())
+        val outcome = withTimeout(3_000) {
+            f.repository.purchase(Activity(), PaywallPlanDefaults.yearlyProductId)
+        }
+        assertEquals(PremiumPurchaseResult.Success, outcome)
+        assertTrue(f.repository.isPro.first())
+        assertEquals(1, f.client.tokens.size)
+        f.client.completeHeld()
+        f.idle()
+    }
+
+    @Test
+    fun `empty purchase tokens are not treated as valid purchases`() = runBlocking {
+        val f = fixture(listOf(purchase(token = "")))
+        f.idle()
+        assertFalse(f.repository.isPro.first())
+        assertTrue(f.client.tokens.isEmpty())
+    }
+
+    @Test
+    fun `temporary errors use bounded exponential backoff then succeed`() = runBlocking {
+        for (code in listOf(
+            BillingClient.BillingResponseCode.SERVICE_DISCONNECTED,
+            BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE,
+            BillingClient.BillingResponseCode.NETWORK_ERROR,
+            BillingClient.BillingResponseCode.ERROR,
+        )) {
+            val f = fixture(listOf(purchase()), listOf(code, code, BillingClient.BillingResponseCode.OK))
+            assertEquals(2_000L, f.nextDelay())
+            assertTrue(f.repository.isPro.first())
+            f.releaseRetry()
+            assertEquals(4_000L, f.nextDelay())
+            assertEquals(2, f.client.tokens.size)
+            f.releaseRetry()
+            f.idle()
+            assertEquals(3, f.client.tokens.size)
+            assertTrue(f.repository.isPro.first())
+        }
+    }
+
+    @Test
+    fun `nonrecoverable acknowledgment error stops retrying without revoking confirmed Pro`() = runBlocking {
+        val f = fixture(listOf(purchase()), listOf(BillingClient.BillingResponseCode.DEVELOPER_ERROR))
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+        assertTrue(f.delays.tryReceive().isFailure)
+        assertTrue(f.repository.isPro.first())
+    }
+
+    @Test
+    fun `automatic purchase reconciliation does not restart a terminal failure`() = runBlocking {
+        val f = fixture(codes = listOf(BillingClient.BillingResponseCode.DEVELOPER_ERROR))
+        f.idle()
+        f.client.owned = listOf(purchase())
+        assertEquals(PremiumPurchaseResult.Success,
+            f.repository.purchase(Activity(), PaywallPlanDefaults.yearlyProductId))
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+        assertTrue(f.repository.isPro.first())
+    }
+
+    @Test
+    fun `connection recovery uses the same bounded retry budget without losing Pro`() = runBlocking {
+        val f = fixture(listOf(purchase()), listOf(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED))
+        assertEquals(2_000L, f.nextDelay())
+        f.client.ready = false
+        f.client.connectionCode = BillingClient.BillingResponseCode.SERVICE_DISCONNECTED
+        f.releaseRetry()
+        assertEquals(4_000L, f.nextDelay())
+        assertTrue(f.repository.isPro.first())
+        f.client.connectionCode = BillingClient.BillingResponseCode.OK
+        f.releaseRetry()
+        f.idle()
+        assertEquals(2, f.client.tokens.size)
+        assertTrue(f.repository.isPro.first())
+    }
+
+    @Test
+    fun `exhausted retries can resume on a later refresh`() = runBlocking {
+        val f = fixture(listOf(purchase()), List(3) { BillingClient.BillingResponseCode.NETWORK_ERROR })
+        assertEquals(2_000L, f.nextDelay())
+        f.releaseRetry()
+        assertEquals(4_000L, f.nextDelay())
+        f.releaseRetry()
+        f.idle()
+        assertEquals(3, f.client.tokens.size)
+        assertTrue(f.repository.isPro.first())
+        f.repository.refresh()
+        f.idle()
+        assertEquals(4, f.client.tokens.size)
+        assertTrue(f.repository.isPro.first())
+    }
+
+    @Test
+    fun `successful tokens are not acknowledged again from stale purchase snapshots`() = runBlocking {
+        val f = fixture(listOf(purchase()))
+        f.idle()
+        repeat(3) { f.repository.refresh() }
+        f.client.emit(f.client.owned)
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+    }
+
+    @Test
+    fun `overlapping refresh restore and callbacks share one acknowledgment`() = runBlocking {
+        val f = fixture(listOf(purchase()), holdAcknowledgments = true)
+        f.nextAcknowledgment()
+        withTimeout(3_000) { f.repository.isPro.first { it } }
+        coroutineScope {
+            awaitAll(async { f.repository.refresh() }, async { f.repository.restorePurchases() })
+        }
+        f.client.emit(f.client.owned)
+        assertEquals(1, f.client.tokens.size)
+        f.client.completeHeld()
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+    }
+
+    @Test
+    fun `new repository rediscovers unacknowledged purchase after process cancellation`() = runBlocking {
+        val f = fixture(listOf(purchase()), listOf(BillingClient.BillingResponseCode.NETWORK_ERROR))
+        f.nextDelay()
+        assertTrue(f.repository.isPro.first())
+        f.restart()
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+        assertTrue(f.repository.isPro.first())
+    }
+
+    @Test
+    fun `authoritative empty query revokes Pro and stops obsolete retries`() = runBlocking {
+        val f = fixture(listOf(purchase()), listOf(BillingClient.BillingResponseCode.NETWORK_ERROR))
+        f.nextDelay()
+        f.client.owned = emptyList()
+        f.repository.refresh()
+        assertFalse(f.repository.isPro.first())
+        f.releaseRetry()
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+    }
+
+    @Test
+    fun `cancelled but still active subscription retains Pro until Play removes it`() = runBlocking {
+        val f = fixture(listOf(purchase(acknowledged = true, autoRenewing = false)))
+        f.idle()
+        assertTrue(f.repository.isPro.first())
+        f.client.owned = emptyList()
+        assertEquals(PremiumRestoreResult.NothingToRestore, f.repository.restorePurchases())
+        assertFalse(f.repository.isPro.first())
+    }
+
+    @Test
+    fun `query or connection failure does not clear existing Pro`() = runBlocking {
+        val f = fixture(listOf(purchase(acknowledged = true)))
+        f.idle()
+        f.client.queryCode = BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE
+        f.repository.refresh()
+        assertTrue(f.repository.isPro.first())
+        f.client.ready = false
+        f.client.connectionCode = BillingClient.BillingResponseCode.SERVICE_DISCONNECTED
+        f.repository.refresh()
+        assertTrue(f.repository.isPro.first())
+    }
+
+    @Test
+    fun `item not owned refreshes ownership rather than retrying a revoked token`() = runBlocking {
+        val f = fixture(listOf(purchase()), holdAcknowledgments = true)
+        f.nextAcknowledgment()
+        f.client.owned = emptyList()
+        f.client.completeHeld(BillingClient.BillingResponseCode.ITEM_NOT_OWNED)
+        f.idle()
+        assertFalse(f.repository.isPro.first())
+        assertEquals(1, f.client.tokens.size)
+    }
+
+    @Test
+    fun `item not owned can recover after a fresh ownership query`() = runBlocking {
+        val f = fixture(listOf(purchase()), listOf(BillingClient.BillingResponseCode.ITEM_NOT_OWNED))
+        assertEquals(2_000L, f.nextDelay())
+        f.releaseRetry()
+        f.idle()
+        assertTrue(f.repository.isPro.first())
+        assertEquals(2, f.client.tokens.size)
+    }
+
+    @Test
+    fun `ownership query failure defers acknowledgment without losing cached Pro`() = runBlocking {
+        val f = fixture(listOf(purchase()), holdAcknowledgments = true)
+        f.nextAcknowledgment()
+        f.client.queryCode = BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE
+        f.client.completeHeld(BillingClient.BillingResponseCode.ITEM_NOT_OWNED)
+        f.idle()
+        assertTrue(f.repository.isPro.first())
+        assertEquals(1, f.client.tokens.size)
+        assertTrue(f.delays.tryReceive().isFailure)
+    }
+
+    @Test
+    fun `ownership restoration does not depend on product catalog callbacks`() = runBlocking {
+        val f = fixture(listOf(purchase()), holdProductQueries = true)
+        withTimeout(3_000) { f.repository.isPro.first { it } }
+        assertEquals(PremiumRestoreResult.Restored,
+            withTimeout(3_000) { f.repository.restorePurchases() })
+        assertTrue(f.repository.isPro.first())
+        assertEquals(1, f.client.tokens.size)
+    }
+
+    @Test
+    fun `external acknowledgment cancels waiting retry despite stale snapshot`() = runBlocking {
+        val f = fixture(listOf(purchase()), listOf(BillingClient.BillingResponseCode.NETWORK_ERROR))
+        assertEquals(2_000L, f.nextDelay())
+        f.client.owned = listOf(purchase(acknowledged = true))
+        assertEquals(PremiumRestoreResult.Restored, f.repository.restorePurchases())
+        f.client.owned = listOf(purchase())
+        f.repository.refresh()
+        f.releaseRetry()
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+        assertTrue(f.repository.isPro.first())
+    }
+
+    @Test
+    fun `pending replacement cancels waiting retry and cached entitlement`() = runBlocking {
+        val f = fixture(listOf(purchase()), listOf(BillingClient.BillingResponseCode.NETWORK_ERROR))
+        f.nextDelay()
+        f.client.owned = listOf(purchase(pending = true))
+        assertEquals(PremiumRestoreResult.NothingToRestore, f.repository.restorePurchases())
+        f.releaseRetry()
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+        assertFalse(f.repository.isPro.first())
+    }
+
+    @Test
+    fun `parallel entries never overlap a slow SDK acknowledgment`() = runBlocking {
+        val f = fixture(listOf(purchase()), holdAcknowledgments = true)
+        f.nextAcknowledgment()
+        withTimeout(3_000) { f.repository.isPro.first { it } }
+        coroutineScope {
+            (1..24).map { index -> async(Dispatchers.Default) {
+                if (index % 2 == 0) f.repository.refresh() else f.repository.restorePurchases()
+                f.client.emit(f.client.owned)
+            } }.awaitAll()
+        }
+        delay(31_000)
+        assertEquals(1, f.client.tokens.size)
+        assertTrue(f.delays.tryReceive().isFailure)
+        f.client.completeHeld()
+        f.idle()
+        f.repository.refresh()
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+    }
+
+    @Test
+    fun `terminal failure defers callbacks but public restore permits recovery`() = runBlocking {
+        val f = fixture(listOf(purchase()), listOf(BillingClient.BillingResponseCode.DEVELOPER_ERROR))
+        f.idle()
+        repeat(8) { f.client.emit(f.client.owned) }
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+        assertTrue(f.repository.isPro.first())
+        assertEquals(PremiumRestoreResult.Restored, f.repository.restorePurchases())
+        f.idle()
+        assertEquals(2, f.client.tokens.size)
+        assertTrue(f.delays.tryReceive().isFailure)
+    }
+
+    @Test
+    fun `purchase callback acknowledges even when cache persistence fails`() = runBlocking {
+        val f = fixture(failCacheWrites = true)
+        f.idle()
+        f.client.owned = listOf(purchase())
+        f.client.emit(f.client.owned)
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+        assertTrue(f.storageFailures.tryReceive().isSuccess)
+    }
+
+    @Test
+    fun `restore and restart acknowledge even when cache persistence fails`() = runBlocking {
+        val f = fixture(failCacheWrites = true)
+        f.idle()
+        f.client.owned = listOf(purchase())
+        assertTrue(f.repository.restorePurchases() is PremiumRestoreResult.Failure)
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+        f.restart()
+        f.idle()
+        assertEquals(1, f.client.tokens.size)
+        assertTrue(f.storageFailures.tryReceive().isSuccess)
+    }
+
+    @Test
+    fun `acknowledgment retries survive cache persistence failure`() = runBlocking {
+        val f = fixture(
+            listOf(purchase()),
+            listOf(BillingClient.BillingResponseCode.NETWORK_ERROR, BillingClient.BillingResponseCode.NETWORK_ERROR),
+            failCacheWrites = true,
+        )
+        assertEquals(2_000L, f.nextDelay())
+        f.releaseRetry()
+        assertEquals(4_000L, f.nextDelay())
+        f.releaseRetry()
+        f.idle()
+        assertEquals(3, f.client.tokens.size)
+        assertTrue(f.storageFailures.tryReceive().isSuccess)
+    }
+
+    private fun fixture(
+        owned: List<Purchase> = emptyList(),
+        codes: List<Int> = emptyList(),
+        holdAcknowledgments: Boolean = false,
+        holdProductQueries: Boolean = false,
+        failCacheWrites: Boolean = false,
+    ) = Fixture(owned, codes, holdAcknowledgments, holdProductQueries, failCacheWrites).also { fixtures += it }
+}
+
+private class Fixture(
+    owned: List<Purchase>,
+    codes: List<Int>,
+    holdAcknowledgments: Boolean,
+    holdProductQueries: Boolean,
+    failCacheWrites: Boolean,
+) {
+    private val directory = Files.createTempDirectory("repbuzz-billing-test-").toFile()
+    private val storeJob = SupervisorJob()
+    private val backingStore = PreferenceDataStoreFactory.create(
+        scope = CoroutineScope(storeJob + Dispatchers.IO),
+        produceFile = { directory.resolve("test.preferences_pb") },
+    )
+    private val store = object : DataStore<Preferences> {
+        override val data = backingStore.data
+        override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences {
+            if (failCacheWrites) throw IOException("Synthetic cache write failure")
+            return backingStore.updateData(transform)
+        }
+    }
+    val storageFailures = Channel<Throwable>(Channel.UNLIMITED)
+    private val exceptionHandler = CoroutineExceptionHandler { _, failure ->
+        if (failure is IOException) storageFailures.trySend(failure) else throw failure
+    }
+    private var job = SupervisorJob()
+    private var scope = CoroutineScope(job + Dispatchers.Unconfined + exceptionHandler)
+    val delays = Channel<Long>(Channel.UNLIMITED)
+    private val retryGate = Channel<Unit>(Channel.UNLIMITED)
+    var client = ScriptedBillingClient(owned, codes, holdAcknowledgments).also {
+        it.holdProductQueries = holdProductQueries
+    }
+        private set
+    var repository = createRepository()
+        private set
+
+    private fun createRepository() = BillingPremiumStateRepository(
+        RuntimeEnvironment.getApplication(), scope, store,
+        { _, listener -> client.also { it.listener = listener } },
+        { milliseconds -> delays.send(milliseconds); retryGate.receive() },
+    )
+
+    suspend fun idle() = withTimeout(3_000) {
+        while (job.children.any()) job.children.toList().forEach { it.join() }
+    }
+
+    suspend fun nextDelay() = withTimeout(3_000) { delays.receive() }
+    suspend fun nextAcknowledgment() = withTimeout(3_000) { client.attempts.receive() }
+    suspend fun releaseRetry() = retryGate.send(Unit)
+
+    suspend fun restart() {
+        job.cancelAndJoin()
+        client = ScriptedBillingClient(client.owned)
+        job = SupervisorJob()
+        scope = CoroutineScope(job + Dispatchers.Unconfined + exceptionHandler)
+        repository = createRepository()
+    }
+
+    suspend fun close() {
+        job.cancelAndJoin()
+        storeJob.cancelAndJoin()
+        directory.deleteRecursively()
+    }
+}
+
+private class ScriptedBillingClient(
+    var owned: List<Purchase> = emptyList(),
+    codes: List<Int> = emptyList(),
+    private val holdAcknowledgments: Boolean = false,
+) : BillingClient() {
+    lateinit var listener: PurchasesUpdatedListener
+    val tokens = CopyOnWriteArrayList<String>()
+    val attempts = Channel<String>(Channel.UNLIMITED)
+    private val responses = ArrayDeque(codes)
+    private val held = CopyOnWriteArrayList<AcknowledgePurchaseResponseListener>()
+    var ready = true
+    var connectionCode = BillingResponseCode.OK
+    var queryCode = BillingResponseCode.OK
+    var holdProductQueries = false
+
+    override fun acknowledgePurchase(params: AcknowledgePurchaseParams, listener: AcknowledgePurchaseResponseListener) {
+        tokens += params.purchaseToken
+        attempts.trySend(params.purchaseToken)
+        if (holdAcknowledgments) held += listener
+        else listener.onAcknowledgePurchaseResponse(result(responses.removeFirstOrNull() ?: BillingResponseCode.OK))
+    }
+
+    fun completeHeld(code: Int = BillingResponseCode.OK) {
+        held.toList().forEach { it.onAcknowledgePurchaseResponse(result(code)) }
+        held.clear()
+    }
+
+    fun emit(purchases: List<Purchase>) = listener.onPurchasesUpdated(result(BillingResponseCode.OK), purchases)
+    override fun queryPurchasesAsync(params: QueryPurchasesParams, listener: PurchasesResponseListener) =
+        listener.onQueryPurchasesResponse(result(queryCode), owned)
+
+    override fun queryProductDetailsAsync(params: QueryProductDetailsParams, listener: ProductDetailsResponseListener) {
+        if (holdProductQueries) return
+        val json = """{"productId":"premium","type":"subs","title":"Pro","name":"Pro","description":"Pro","subscriptionOfferDetails":[{"basePlanId":"yearly","offerIdToken":"test-offer","offerTags":[],"pricingPhases":[{"billingPeriod":"P1Y","priceAmountMicros":9990000,"formattedPrice":"9.99","priceCurrencyCode":"USD","recurrenceMode":1,"billingCycleCount":0}]}]}"""
+        val product = ProductDetails::class.java.getDeclaredConstructor(String::class.java)
+            .apply { isAccessible = true }.newInstance(json)
+        listener.onProductDetailsResponse(result(BillingResponseCode.OK), QueryProductDetailsResult.create(listOf(product), emptyList()))
+    }
+
+    override fun isReady() = ready
+    override fun getConnectionState() = if (ready) ConnectionState.CONNECTED else ConnectionState.DISCONNECTED
+    override fun startConnection(listener: BillingClientStateListener) {
+        ready = connectionCode == BillingResponseCode.OK
+        listener.onBillingSetupFinished(result(connectionCode))
+    }
+
+    override fun launchBillingFlow(activity: Activity, params: BillingFlowParams): BillingResult {
+        emit(owned)
+        return result(BillingResponseCode.OK)
+    }
+
+    override fun endConnection() { ready = false }
+    override fun isFeatureSupported(feature: String) = result(BillingResponseCode.OK)
+    override fun consumeAsync(params: ConsumeParams, listener: ConsumeResponseListener) = error("Not used")
+    override fun showInAppMessages(activity: Activity, params: InAppMessageParams, listener: InAppMessageResponseListener): BillingResult = error("Not used")
+    override fun getBillingConfigAsync(params: GetBillingConfigParams, listener: BillingConfigResponseListener) = error("Not used")
+    override fun showAlternativeBillingOnlyInformationDialog(activity: Activity, listener: AlternativeBillingOnlyInformationDialogListener): BillingResult = error("Not used")
+    override fun showExternalOfferInformationDialog(activity: Activity, listener: ExternalOfferInformationDialogListener): BillingResult = error("Not used")
+    override fun createAlternativeBillingOnlyReportingDetailsAsync(listener: AlternativeBillingOnlyReportingDetailsListener) = error("Not used")
+    override fun createExternalOfferReportingDetailsAsync(listener: ExternalOfferReportingDetailsListener) = error("Not used")
+    override fun isAlternativeBillingOnlyAvailableAsync(listener: AlternativeBillingOnlyAvailabilityListener) = error("Not used")
+    override fun isExternalOfferAvailableAsync(listener: ExternalOfferAvailabilityListener) = error("Not used")
+    override fun createBillingProgramReportingDetailsAsync(params: BillingProgramReportingDetailsParams, listener: BillingProgramReportingDetailsListener) = error("Not used")
+    override fun isBillingProgramAvailableAsync(program: Int, listener: BillingProgramAvailabilityListener) = error("Not used")
+    override fun launchExternalLink(activity: Activity, params: LaunchExternalLinkParams, listener: LaunchExternalLinkResponseListener) = error("Not used")
+}
+
+private fun result(code: Int) = BillingResult.newBuilder().setResponseCode(code).build()
+
+private fun purchase(
+    token: String = "synthetic-token",
+    acknowledged: Boolean = false,
+    pending: Boolean = false,
+    product: String = "premium",
+    autoRenewing: Boolean = true,
+) = Purchase(
+    """{"productId":"$product","purchaseToken":"$token","purchaseState":${if (pending) 4 else 0},"acknowledged":$acknowledged,"autoRenewing":$autoRenewing}""",
+    "synthetic-signature",
+)

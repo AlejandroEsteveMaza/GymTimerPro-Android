@@ -22,10 +22,8 @@ import com.alejandroestevemaza.gymtimerpro.core.model.Routine
 import com.alejandroestevemaza.gymtimerpro.core.model.RoutineClassification
 import com.alejandroestevemaza.gymtimerpro.core.model.TrainingSessionState
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallConfig
-import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallEntryPoint
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallInfoLevel
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallPlanDefaults
-import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallPresentationContext
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallPresentationRequest
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.copySpec
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.ui.PaywallScreenContent
@@ -173,6 +171,7 @@ class DesignScreensRoborazziTest {
             onToggleClassification = {},
             onSaveEditor = {},
             onDeleteRoutine = {},
+            onDuplicateRoutine = {},
             onApplyOrRemoveFromTraining = {},
         )
     }
@@ -237,6 +236,7 @@ class DesignScreensRoborazziTest {
             onToggleClassification = {},
             onSaveEditor = {},
             onDeleteRoutine = {},
+            onDuplicateRoutine = {},
             onApplyOrRemoveFromTraining = {},
         )
     }
@@ -282,6 +282,7 @@ class DesignScreensRoborazziTest {
             onToggleClassification = {},
             onSaveEditor = {},
             onDeleteRoutine = {},
+            onDuplicateRoutine = {},
             onApplyOrRemoveFromTraining = {},
             previewShowEditorInline = true,
         )
@@ -348,10 +349,7 @@ class DesignScreensRoborazziTest {
     @Test
     fun paywall_standard_pro_light() = captureScreenRoboImage("paywall__standard-pro__light__pixel5") {
         val request = PaywallPresentationRequest(
-            context = PaywallPresentationContext(
-                entryPoint = PaywallEntryPoint.ProModule,
-                infoLevel = PaywallInfoLevel.Standard,
-            ),
+            infoLevel = PaywallInfoLevel.Standard,
             dailyLimit = 16,
             consumedToday = 4,
         )
@@ -362,7 +360,7 @@ class DesignScreensRoborazziTest {
                 selectedProductId = PaywallPlanDefaults.yearlyProductId,
             ),
             config = samplePaywallConfig,
-            copySpec = request.context.copySpec(),
+            copySpec = request.infoLevel.copySpec(),
             onDismiss = {},
             onSelectProduct = {},
             onPurchase = { _: Activity -> },
@@ -373,10 +371,7 @@ class DesignScreensRoborazziTest {
     @Test
     fun paywall_light_limit_light() = captureScreenRoboImage("paywall__light-limit__light__pixel5") {
         val request = PaywallPresentationRequest(
-            context = PaywallPresentationContext(
-                entryPoint = PaywallEntryPoint.DailyLimitDuringWorkout,
-                infoLevel = PaywallInfoLevel.Light,
-            ),
+            infoLevel = PaywallInfoLevel.Light,
             dailyLimit = 16,
             consumedToday = 16,
         )
@@ -387,7 +382,7 @@ class DesignScreensRoborazziTest {
                 selectedProductId = PaywallPlanDefaults.yearlyProductId,
             ),
             config = samplePaywallConfig,
-            copySpec = request.context.copySpec(),
+            copySpec = request.infoLevel.copySpec(),
             onDismiss = {},
             onSelectProduct = {},
             onPurchase = { _: Activity -> },
@@ -398,10 +393,7 @@ class DesignScreensRoborazziTest {
     @Test
     fun paywall_detailed_pro_light() = captureScreenRoboImage("paywall__detailed-pro__light__pixel5") {
         val request = PaywallPresentationRequest(
-            context = PaywallPresentationContext(
-                entryPoint = PaywallEntryPoint.ProModule,
-                infoLevel = PaywallInfoLevel.Detailed,
-            ),
+            infoLevel = PaywallInfoLevel.Detailed,
             dailyLimit = 16,
             consumedToday = 2,
         )
@@ -412,7 +404,7 @@ class DesignScreensRoborazziTest {
                 selectedProductId = PaywallPlanDefaults.yearlyProductId,
             ),
             config = samplePaywallConfig,
-            copySpec = request.context.copySpec(),
+            copySpec = request.infoLevel.copySpec(),
             onDismiss = {},
             onSelectProduct = {},
             onPurchase = { _: Activity -> },

@@ -1,9 +1,8 @@
 package com.alejandroestevemaza.gymtimerpro.feature.paywall
 
-import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallEntryPoint
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallInfoLevel
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallPlanDefaults
-import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallPresentationContext
+import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallPresentationRequest
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallSecondaryAction
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.copySpec
 import org.junit.Assert.assertEquals
@@ -15,31 +14,29 @@ import org.junit.Test
 class PaywallCopyMatrixContractTest {
 
     @Test
-    fun `copy matrix exposes all 6 variants with expected optional sections`() {
+    fun `copy matrix covers all info levels below and at the daily limit`() {
         val cases = listOf(
-            Case(PaywallInfoLevel.Light, PaywallEntryPoint.ProModule, hasSecondaryCta = true, hasIncludeSection = false),
-            Case(PaywallInfoLevel.Light, PaywallEntryPoint.DailyLimitDuringWorkout, hasSecondaryCta = true, hasIncludeSection = false),
-            Case(PaywallInfoLevel.Standard, PaywallEntryPoint.ProModule, hasSecondaryCta = false, hasIncludeSection = false),
-            Case(PaywallInfoLevel.Standard, PaywallEntryPoint.DailyLimitDuringWorkout, hasSecondaryCta = true, hasIncludeSection = false),
-            Case(PaywallInfoLevel.Detailed, PaywallEntryPoint.ProModule, hasSecondaryCta = false, hasIncludeSection = true),
-            Case(PaywallInfoLevel.Detailed, PaywallEntryPoint.DailyLimitDuringWorkout, hasSecondaryCta = true, hasIncludeSection = true),
+            Case(PaywallInfoLevel.Light, consumedToday = 4, hasIncludeSection = false),
+            Case(PaywallInfoLevel.Light, consumedToday = 16, hasIncludeSection = false),
+            Case(PaywallInfoLevel.Standard, consumedToday = 4, hasIncludeSection = false),
+            Case(PaywallInfoLevel.Standard, consumedToday = 16, hasIncludeSection = false),
+            Case(PaywallInfoLevel.Detailed, consumedToday = 4, hasIncludeSection = true),
+            Case(PaywallInfoLevel.Detailed, consumedToday = 16, hasIncludeSection = true),
         )
 
         cases.forEach { case ->
-            val spec = PaywallPresentationContext(
-                entryPoint = case.entryPoint,
+            val request = PaywallPresentationRequest(
                 infoLevel = case.infoLevel,
-            ).copySpec()
+                dailyLimit = 16,
+                consumedToday = case.consumedToday,
+            )
+            val spec = request.infoLevel.copySpec()
 
             assertEquals("Every variant must include 3 bullet lines", 3, spec.bulletRes.size)
             assertNull("Monthly badge must remain null by contract", spec.monthlyBadgeRes)
             assertEquals("Secondary action contract changed unexpectedly", PaywallSecondaryAction.Dismiss, spec.ctaSecondaryAction)
 
-            if (case.hasSecondaryCta) {
-                assertNotNull("Missing secondary CTA for $case", spec.ctaSecondaryRes)
-            } else {
-                assertNull("Unexpected secondary CTA for $case", spec.ctaSecondaryRes)
-            }
+            assertNotNull("Every info level must expose a dismiss CTA for $case", spec.ctaSecondaryRes)
 
             if (case.hasIncludeSection) {
                 assertNotNull("Missing include section title for $case", spec.includeSectionTitleRes)
@@ -67,7 +64,6 @@ class PaywallCopyMatrixContractTest {
 
 private data class Case(
     val infoLevel: PaywallInfoLevel,
-    val entryPoint: PaywallEntryPoint,
-    val hasSecondaryCta: Boolean,
+    val consumedToday: Int,
     val hasIncludeSection: Boolean,
 )
