@@ -1,6 +1,6 @@
 # RepBuzz Android Billing and paywall corrections
 
-**Status: local fixes only; not production-ready.** This follow-up uses `docs/repbuzz-android-monetization-analytics-audit.md` as its source of technical requirements. That file and its diagnostic capture remain in the original worktree.
+**Status: partial; not production-ready.** Local tests pass, but targeted review identified a remaining concurrent entitlement regression and Play Billing Lab was not run. This follow-up uses `docs/repbuzz-android-monetization-analytics-audit.md` as its source of technical requirements. That file and its diagnostic capture remain in the original worktree.
 
 ## Initial state and evidence
 
@@ -28,6 +28,7 @@ No Play edit, publication, upload, catalog mutation, real purchase, backend or a
 - Keep the last positive Play ownership locally for **up to 24 hours** after verification if Play cannot be queried. At expiration, attempt a bounded Play verification before withdrawing previously granted access. A fresh verified negative clears it; a cached legacy Boolean without a verification timestamp does not authorize offline Pro. A clock moved backwards does not extend offline access on a fresh read. Cache persistence I/O failure retains the in-memory result for the process only.
 - Local checkout and ownership checks are not server validation. The app cannot independently know the subscription's exact expiry, its grace/hold state, transaction origin, refunds or account identity when Play is unavailable. Access tracks Play's current ownership snapshot; backward clock changes, cached Play state, reinstall, account switch, and billing transitions still need a license-test run. No signature/server claim is made.
 - Acknowledgment needs a running client. A missing callback is bounded; a later foreground/restore check can retry only when a fresh Play snapshot still owns the unacknowledged token. A timeout does not prove that the original SDK request was canceled. Closed-app recovery or a guarantee against automatic refunds requires additional design. Any new server or Play RTDN setup is out of scope.
+- **Open blocker:** an older successful ownership query with an empty result can temporarily remove verified Pro while a newer query is still in flight. The targeted validator rejected the final correction for this regression even though it confirmed the original five findings were corrected. The single correction allowance was exhausted; there is no local review approval. A follow-up should pin both this ordering and the already-tested case where a newer failed query must not discard an older valid Restore result.
 - An offer returned by the client is evaluated against configured plans and its actual phases. Developer-determined creator offers would additionally need explicit app-side targeting before activation. No such campaign was configured or tested.
 
 ## Non-billing changes excluded
@@ -57,7 +58,9 @@ The original checkout retains its version bump, notification and formatting chan
 - `Premium.kt`, `PremiumOfferPolicy.kt`, the paywall dialog/view model/state, and `values*/strings_billing.xml`: selected offer, renewal and savings disclosure, localized copy and differentiated UI states.
 - Billing, offer policy, localization and design test fixtures; this report, its two diagnostic PNGs, and `odd/tasks/play-billing-paywall.md`.
 - `74a1107` — scoped import of pre-existing acknowledgment recovery and compatibility fixtures.
-- The main correction commit is recorded in [`odd/tasks/play-billing-paywall.md`](../odd/tasks/play-billing-paywall.md).
+- `b520d1d` — offer/copy and Billing behavior, localized resources, test fixtures and captures.
+- `32c9813` — immediate launch rejection cleanup and online verification at entitlement expiry.
+- `deb27fc` — bounded five-finding correction, with **80/80** local tests. Targeted review ended escalated on the stale-negative query regression. See [`odd/tasks/play-billing-paywall.md`](../odd/tasks/play-billing-paywall.md).
 
 ## Remaining release gates
 
