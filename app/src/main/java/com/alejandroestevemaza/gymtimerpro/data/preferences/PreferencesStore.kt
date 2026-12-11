@@ -18,6 +18,7 @@ object PreferencesKeys {
     val trainingRestIncrement = intPreferencesKey("training.rest_increment")
     val energySavingMode = intPreferencesKey("energy_saving.mode")
     val cachedIsPro = booleanPreferencesKey("purchase.cachedIsPro")
+    val proVerifiedAtMillis = longPreferencesKey("purchase.proVerifiedAtMillis")
     val trainingTotalSets = intPreferencesKey("training.total_sets")
     val trainingRestSeconds = intPreferencesKey("training.rest_seconds")
     val trainingCurrentSet = intPreferencesKey("training.current_set")

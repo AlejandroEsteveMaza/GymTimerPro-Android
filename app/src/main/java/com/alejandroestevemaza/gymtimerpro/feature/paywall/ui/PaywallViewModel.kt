@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPlanKind
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumCatalogStatus
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumProduct
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPurchaseError
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPurchaseResult
@@ -32,11 +33,15 @@ class PaywallViewModel(
         premiumStateRepository.isPro,
         premiumStateRepository.productsById,
         premiumStateRepository.isLoading,
-    ) { isPro, productsById, isLoading ->
+        premiumStateRepository.catalogStatus,
+        premiumStateRepository.checkoutBlocked,
+    ) { isPro, productsById, isLoading, catalogStatus, checkoutBlocked ->
         RepositoryState(
             isPro = isPro,
             productsById = productsById,
             isLoading = isLoading,
+            catalogStatus = catalogStatus,
+            checkoutBlocked = checkoutBlocked,
         )
     }
 
@@ -69,6 +74,8 @@ class PaywallViewModel(
             selectedProductId = effectiveSelectedProductId,
             purchaseError = purchaseError,
             showRestoreInfo = showRestoreInfo,
+            catalogStatus = repositoryState.catalogStatus,
+            checkoutBlocked = repositoryState.checkoutBlocked,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -96,9 +103,8 @@ class PaywallViewModel(
         showRestoreInfo.value = false
     }
 
-    fun onPurchase(activity: Activity) {
-        val productId = uiState.value.selectedProductId
-        if (productId == null) {
+    fun onPurchase(activity: Activity, displayed: PremiumProduct?) {
+        if (displayed == null) {
             purchaseError.value = PremiumPurchaseError.ProductUnavailable
             return
         }
@@ -108,13 +114,9 @@ class PaywallViewModel(
             purchaseError.value = null
             showRestoreInfo.value = false
             try {
-                when (val result = premiumStateRepository.purchase(activity, productId)) {
+                when (val result = premiumStateRepository.purchase(activity, displayed.id, displayed)) {
                     PremiumPurchaseResult.Success -> Unit
-                    is PremiumPurchaseResult.Failure -> {
-                        if (result.error != PremiumPurchaseError.UserCancelled) {
-                            purchaseError.value = result.error
-                        }
-                    }
+                    is PremiumPurchaseResult.Failure -> purchaseError.value = result.error
                 }
             } finally {
                 isProcessing.value = false
@@ -159,4 +161,6 @@ private data class RepositoryState(
     val isPro: Boolean,
     val productsById: Map<String, PremiumProduct>,
     val isLoading: Boolean,
+    val catalogStatus: PremiumCatalogStatus,
+    val checkoutBlocked: Boolean,
 )

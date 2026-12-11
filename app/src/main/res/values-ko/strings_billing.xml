@@ -1,0 +1,14 @@
+<resources>
+    <string name="pro_verified_title">일일 제한 없이 운동하세요</string>
+    <string name="pro_verified_description">세트 사이 휴식 횟수가 하루 %1$d회로 제한되지 않아 계속 운동할 수 있어요.</string>
+    <string name="pro_verified_benefit">세트 사이 휴식 타이머를 횟수 제한 없이 시작하세요.</string>
+    <string name="pro_subscribe">구독하기</string>
+    <string name="pro_start_trial">무료 체험 시작</string>
+    <string name="pro_renewal">Google Play에서 취소할 때까지 %2$s마다 %1$s에 자동 갱신됩니다.</string>
+    <string name="pro_intro_price">처음 %3$d회 결제 주기에는 %2$s마다 %1$s입니다.</string>
+    <string name="pro_annual_savings">정상 요금 대비 %1$s 절약</string>
+    <string name="pro_catalog_partial">일부 요금제만 이용할 수 있습니다.</string>
+    <string name="pro_connection_error">Google Play에서 확인하지 못했습니다. 다시 시도해 주세요.</string>
+    <string name="pro_retry">다시 시도</string>
+    <string name="pro_purchase_reconciling">구매를 확인 중입니다. 다시 시도하기 전에 Google Play에서 확인하거나 구매를 복원하세요.</string>
+</resources>

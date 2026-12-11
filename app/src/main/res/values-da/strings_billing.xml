@@ -1,0 +1,14 @@
+<resources>
+    <string name="pro_verified_title">Træn uden daglig grænse</string>
+    <string name="pro_verified_description">Træn videre uden den daglige grænse på %1$d pauser mellem sæt.</string>
+    <string name="pro_verified_benefit">Ubegrænsede pauser mellem sæt.</string>
+    <string name="pro_subscribe">Abonner</string>
+    <string name="pro_start_trial">Start gratis prøveperiode</string>
+    <string name="pro_renewal">Fornyes for %1$s pr. %2$s, indtil du opsiger i Google Play.</string>
+    <string name="pro_intro_price">%1$s pr. %2$s i %3$d betalingsperioder.</string>
+    <string name="pro_annual_savings">Spar %1$s i forhold til normalprisen</string>
+    <string name="pro_catalog_partial">Kun nogle abonnementer er tilgængelige.</string>
+    <string name="pro_connection_error">Kontrollen hos Google Play kunne ikke gennemføres. Prøv igen.</string>
+    <string name="pro_retry">Prøv igen</string>
+    <string name="pro_purchase_reconciling">Dit køb kontrolleres stadig. Se i Google Play, eller gendan købet, før du prøver igen.</string>
+</resources>

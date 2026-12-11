@@ -2,10 +2,30 @@ package com.alejandroestevemaza.gymtimerpro.feature.paywall
 
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PaywallLocalizationContractTest {
+
+    @Test
+    fun `billing copy and formatting arguments are present in all 15 configurations`() {
+        val signature = Regex("%\\d+\\$[sd]")
+        fun arguments(qualifier: String): Map<String, List<String>> {
+            val file = File(resolveResDir(), "$qualifier/strings_billing.xml")
+            val strings = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+                .parse(file).getElementsByTagName("string")
+            return (0 until strings.length).associate { index ->
+                val node = strings.item(index)
+                assertTrue("$qualifier contains an empty string", node.textContent.isNotBlank())
+                node.attributes.getNamedItem("name").nodeValue to
+                    signature.findAll(node.textContent).map { it.value }.sorted().toList()
+            }
+        }
+        val base = arguments("values")
+        assertEquals(12, base.size)
+        REQUIRED_PAYWALL_LOCALES.forEach { assertEquals(it, base, arguments(it)) }
+    }
 
     @Test
     fun `all paywall locales contain the full keyset and critical auxiliary keys`() {

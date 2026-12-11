@@ -5,9 +5,15 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import com.alejandroestevemaza.gymtimerpro.core.model.BillingPeriod
 import com.alejandroestevemaza.gymtimerpro.core.model.BillingPeriodUnit
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPlanKind
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumCatalogStatus
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumOffer
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPricePhase
+import com.alejandroestevemaza.gymtimerpro.core.model.PREMIUM_YEARLY_BASE_PLAN
+import com.alejandroestevemaza.gymtimerpro.core.model.selectPremiumOffers
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumProduct
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPurchaseError
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPurchaseResult
@@ -24,42 +30,52 @@ import com.android.billingclient.api.Purchase
 import com.android.billingclient.api.PurchasesUpdatedListener
 import com.android.billingclient.api.QueryProductDetailsParams
 import com.android.billingclient.api.QueryPurchasesParams
+import java.io.IOException
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 interface PremiumStateRepository {
     val isPro: Flow<Boolean>
     val productsById: StateFlow<Map<String, PremiumProduct>>
     val isLoading: StateFlow<Boolean>
+    val catalogStatus: StateFlow<PremiumCatalogStatus>
+    val checkoutBlocked: StateFlow<Boolean>
 
     suspend fun refresh()
-    suspend fun purchase(activity: Activity, productId: String): PremiumPurchaseResult
+    suspend fun purchase(activity: Activity, productId: String, displayed: PremiumProduct? = null): PremiumPurchaseResult
     suspend fun restorePurchases(): PremiumRestoreResult
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class BillingPremiumStateRepository internal constructor(
     context: Context,
     private val repositoryScope: CoroutineScope,
     private val preferences: DataStore<Preferences>,
     clientFactory: (Context, PurchasesUpdatedListener) -> BillingClient,
     private val waitBeforeRetry: suspend (Long) -> Unit,
+    private val checkoutTimeoutMillis: Long = 90_000L,
+    private val nowMillis: () -> Long = System::currentTimeMillis,
 ) : PremiumStateRepository {
     constructor(context: Context) : this(
         context,
@@ -72,6 +88,7 @@ class BillingPremiumStateRepository internal constructor(
     private val appContext = context.applicationContext
     private val connectionMutex = Mutex()
     private val purchaseMutex = Mutex()
+    private val catalogMutex = Mutex()
     private val pendingPurchaseMutex = Mutex()
     private val reconciliationMutex = Mutex()
     private val acknowledgementMutex = Mutex()
@@ -81,7 +98,13 @@ class BillingPremiumStateRepository internal constructor(
     private val activePurchases = mutableMapOf<String, Purchase>()
     private val mutableProductsById = MutableStateFlow<Map<String, PremiumProduct>>(emptyMap())
     private val mutableIsLoading = MutableStateFlow(false)
-    private val productDetailsById = mutableMapOf<String, ProductDetails>()
+    private val mutableCatalogStatus = MutableStateFlow(PremiumCatalogStatus.Loading)
+    private val mutableCheckoutBlocked = MutableStateFlow(false)
+    private val observedPending = MutableStateFlow(false)
+    private val verifiedOwnership = MutableStateFlow<Pair<Boolean, Long>?>(null)
+    private var ownershipRevision = 0L // Guarded by reconciliationMutex.
+    private var catalogLoadedAt = 0L
+    private var entries = emptyMap<String, Pair<ProductDetails, PremiumProduct>>()
     private var pendingPurchaseResult: CompletableDeferred<PremiumPurchaseResult>? = null
 
     private val purchasesUpdatedListener = PurchasesUpdatedListener { billingResult, purchases ->
@@ -93,12 +116,29 @@ class BillingPremiumStateRepository internal constructor(
         }
     }
 
-    override val isPro: Flow<Boolean> = preferences.data
-        .map { preferences -> preferences[PreferencesKeys.cachedIsPro] ?: false }
-        .distinctUntilChanged()
+    override val isPro: Flow<Boolean> = combine(
+        verifiedOwnership,
+        preferences.data.catch { error ->
+            if (error !is IOException) throw error
+            emit(emptyPreferences())
+        },
+    ) { verified, cached ->
+        verified ?: ((cached[PreferencesKeys.cachedIsPro] == true) to
+            (cached[PreferencesKeys.proVerifiedAtMillis] ?: 0L))
+    }.transformLatest { (owns, verifiedAt) ->
+        val age = nowMillis() - verifiedAt
+        val valid = owns && verifiedAt > 0 && age in 0 until OFFLINE_PRO_MILLIS
+        emit(valid)
+        if (valid) {
+            delay(OFFLINE_PRO_MILLIS - age)
+            emit(false)
+        }
+    }.distinctUntilChanged()
 
     override val productsById: StateFlow<Map<String, PremiumProduct>> = mutableProductsById.asStateFlow()
     override val isLoading: StateFlow<Boolean> = mutableIsLoading.asStateFlow()
+    override val catalogStatus: StateFlow<PremiumCatalogStatus> = mutableCatalogStatus.asStateFlow()
+    override val checkoutBlocked: StateFlow<Boolean> = mutableCheckoutBlocked.asStateFlow()
 
     private val billingClient = clientFactory(appContext, purchasesUpdatedListener)
 
@@ -112,9 +152,10 @@ class BillingPremiumStateRepository internal constructor(
         mutableIsLoading.value = true
         try {
             acknowledgementMutex.withLock { deferredAcknowledgements.clear() }
-            if (!ensureConnection()) return
-            reconcileEntitlements()
-            loadProductsIfNeeded()
+            coroutineScope {
+                launch { loadProducts(force = true) }
+                refreshOwnedPurchases()
+            }
         } finally {
             mutableIsLoading.value = false
         }
@@ -123,28 +164,49 @@ class BillingPremiumStateRepository internal constructor(
     override suspend fun purchase(
         activity: Activity,
         productId: String,
-    ): PremiumPurchaseResult = purchaseMutex.withLock {
+        displayed: PremiumProduct?,
+    ): PremiumPurchaseResult {
+        if (!purchaseMutex.tryLock()) return PremiumPurchaseResult.Failure(PremiumPurchaseError.Reconciling)
+        try {
+            return purchaseLocked(activity, productId, displayed)
+        } finally {
+            purchaseMutex.unlock()
+        }
+    }
+
+    private suspend fun purchaseLocked(
+        activity: Activity,
+        productId: String,
+        displayed: PremiumProduct?,
+    ): PremiumPurchaseResult {
+        if (mutableCheckoutBlocked.value) {
+            val ownership = refreshOwnedPurchases()
+            return if (ownership == true) PremiumPurchaseResult.Success
+            else PremiumPurchaseResult.Failure(if (observedPending.value) PremiumPurchaseError.Pending
+                else PremiumPurchaseError.Reconciling)
+        }
         if (!ensureConnection()) {
-            return PremiumPurchaseResult.Failure(PremiumPurchaseError.Unknown)
+            return PremiumPurchaseResult.Failure(PremiumPurchaseError.ConnectionUnavailable)
         }
 
-        loadProductsIfNeeded()
-
-        val productDetails = productDetailsById[productId]
+        loadProducts(force = false)
+        val (productDetails, premiumProduct) = catalogMutex.withLock { entries[productId] }
             ?: return PremiumPurchaseResult.Failure(PremiumPurchaseError.ProductUnavailable)
-        val premiumProduct = mutableProductsById.value[productId]
-            ?: return PremiumPurchaseResult.Failure(PremiumPurchaseError.ProductUnavailable)
+        if (displayed != null && displayed != premiumProduct) {
+            return PremiumPurchaseResult.Failure(PremiumPurchaseError.ProductUnavailable)
+        }
 
         val deferred = CompletableDeferred<PremiumPurchaseResult>()
         val previousDeferred = pendingPurchaseMutex.withLock {
             val current = pendingPurchaseResult
             if (current == null) {
                 pendingPurchaseResult = deferred
+                mutableCheckoutBlocked.value = true
             }
             current
         }
         if (previousDeferred != null) {
-            return PremiumPurchaseResult.Failure(PremiumPurchaseError.Unknown)
+            return PremiumPurchaseResult.Failure(PremiumPurchaseError.Reconciling)
         }
 
         val billingFlowParams = BillingFlowParams.newBuilder()
@@ -158,36 +220,36 @@ class BillingPremiumStateRepository internal constructor(
             )
             .build()
 
-        val launchResult = billingClient.launchBillingFlow(activity, billingFlowParams)
+        val launchResult = try {
+            billingClient.launchBillingFlow(activity, billingFlowParams)
+        } catch (_: IllegalStateException) {
+            // A thrown launch does not prove that Play left no transaction.
+            repositoryScope.launch { refreshOwnedPurchases() }
+            return PremiumPurchaseResult.Failure(PremiumPurchaseError.Reconciling)
+        }
         if (launchResult.responseCode != BillingClient.BillingResponseCode.OK) {
-            clearPendingPurchaseResult(deferred)
             if (launchResult.responseCode == BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED) {
-                return if (reconcileEntitlements()) {
-                    PremiumPurchaseResult.Success
-                } else {
-                    PremiumPurchaseResult.Failure(PremiumPurchaseError.Unknown)
+                return when (refreshOwnedPurchases()) {
+                    true -> PremiumPurchaseResult.Success
+                    false, null -> PremiumPurchaseResult.Failure(PremiumPurchaseError.Reconciling)
                 }
             }
+            clearPendingPurchaseResult(deferred)
             return PremiumPurchaseResult.Failure(mapResponseCode(launchResult.responseCode))
         }
 
-        deferred.await()
+        return withTimeoutOrNull(checkoutTimeoutMillis) { deferred.await() } ?: run {
+            repositoryScope.launch { refreshOwnedPurchases() }
+            PremiumPurchaseResult.Failure(PremiumPurchaseError.Reconciling)
+        }
     }
 
     override suspend fun restorePurchases(): PremiumRestoreResult {
         acknowledgementMutex.withLock { deferredAcknowledgements.clear() }
-        return if (!ensureConnection()) {
-            PremiumRestoreResult.Failure(PremiumPurchaseError.Unknown)
-        } else {
-            try {
-                if (reconcileEntitlements()) {
-                    PremiumRestoreResult.Restored
-                } else {
-                    PremiumRestoreResult.NothingToRestore
-                }
-            } catch (_: Throwable) {
-                PremiumRestoreResult.Failure(PremiumPurchaseError.Unknown)
-            }
+        return when (refreshOwnedPurchases()) {
+            true -> PremiumRestoreResult.Restored
+            false -> PremiumRestoreResult.NothingToRestore
+            null -> PremiumRestoreResult.Failure(PremiumPurchaseError.ConnectionUnavailable)
         }
     }
 
@@ -195,11 +257,7 @@ class BillingPremiumStateRepository internal constructor(
         billingResult: BillingResult,
         purchases: List<Purchase>,
     ) {
-        val deferred = pendingPurchaseMutex.withLock {
-            pendingPurchaseResult.also {
-                pendingPurchaseResult = null
-            }
-        }
+        val deferred = pendingPurchaseMutex.withLock { pendingPurchaseResult }
 
         val result = when (billingResult.responseCode) {
             BillingClient.BillingResponseCode.OK -> handleSuccessfulPurchaseUpdate(purchases)
@@ -213,9 +271,10 @@ class BillingPremiumStateRepository internal constructor(
         }
 
         if (deferred != null) {
+            clearPendingPurchaseResult(deferred)
             deferred.complete(result)
         } else if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
-            reconcileEntitlements()
+            refreshOwnedPurchases()
         }
     }
 
@@ -228,16 +287,22 @@ class BillingPremiumStateRepository internal constructor(
         if (premiumPurchases.isEmpty()) {
             return@withLock PremiumPurchaseResult.Failure(PremiumPurchaseError.FailedVerification)
         }
-        if (premiumPurchases.any { it.purchaseState == Purchase.PurchaseState.PENDING }) {
-            return@withLock PremiumPurchaseResult.Failure(PremiumPurchaseError.Pending)
-        }
-
         val confirmed = premiumPurchases.filter { it.isConfirmedPremium() }
         if (confirmed.isEmpty()) {
+            if (premiumPurchases.any { it.isPendingPremium() }) {
+                ownershipRevision++
+                pendingPurchaseMutex.withLock {
+                    observedPending.value = true
+                    mutableCheckoutBlocked.value = true
+                }
+                return@withLock PremiumPurchaseResult.Failure(PremiumPurchaseError.Pending)
+            }
             return@withLock PremiumPurchaseResult.Failure(PremiumPurchaseError.FailedVerification)
         }
+        ownershipRevision++
         acknowledgementMutex.withLock {
             confirmed.forEach { purchase ->
+                if (purchase.purchaseToken !in activePurchases) deferredAcknowledgements -= purchase.purchaseToken
                 activePurchases[purchase.purchaseToken] = purchase
                 if (purchase.isAcknowledged) acknowledgedTokens += purchase.purchaseToken
             }
@@ -248,143 +313,125 @@ class BillingPremiumStateRepository internal constructor(
             // A local cache write must not prevent acknowledging a paid purchase.
             confirmed.forEach { acknowledgeIfNeeded(it) }
         }
-        repositoryScope.launch { reconcileEntitlements() }
+        repositoryScope.launch { refreshOwnedPurchases() }
         PremiumPurchaseResult.Success
     }
 
-    private suspend fun loadProductsIfNeeded() {
-        if (mutableProductsById.value.isNotEmpty()) return
-        if (!ensureConnection()) return
-
-        val allProductDetails = queryProductDetails()
-        productDetailsById.clear()
-        val premiumProducts = mutableListOf<PremiumProduct>()
-        for (productDetails in allProductDetails) {
-            val products = expandProductDetails(productDetails)
-            for (product in products) {
-                productDetailsById[product.id] = productDetails
-                premiumProducts.add(product)
-            }
-        }
-        mutableProductsById.value = premiumProducts.associateBy(PremiumProduct::id)
-    }
-
-    private suspend fun queryProductDetails(): List<ProductDetails> = suspendCancellableCoroutine { continuation ->
-        val productList = listOf(
-            QueryProductDetailsParams.Product.newBuilder()
-                .setProductId(PaywallPlanDefaults.subscriptionProductId)
-                .setProductType(BillingClient.ProductType.SUBS)
-                .build()
-        )
-        val params = QueryProductDetailsParams.newBuilder()
-            .setProductList(productList)
-            .build()
-
-        billingClient.queryProductDetailsAsync(params) { billingResult, productDetailsResult ->
-            if (continuation.isActive) {
-                continuation.resume(
-                    if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
-                        productDetailsResult.productDetailsList
-                    } else {
-                        emptyList()
-                    }
+    private suspend fun loadProducts(force: Boolean) = catalogMutex.withLock {
+        val age = nowMillis() - catalogLoadedAt
+        if (!force && entries.isNotEmpty() && age in 0 until CATALOG_MILLIS) return@withLock
+        val catalog = if (ensureConnection()) queryProductDetails() else null
+        entries = catalog.orEmpty().flatMap { productDetails ->
+            selectPremiumOffers(productDetails.subscriptionOfferDetails.orEmpty().mapNotNull { offer ->
+                toPremiumOffer(productDetails, offer)
+            }).map { offer ->
+                val yearly = offer.basePlanId == PREMIUM_YEARLY_BASE_PLAN
+                val product = PremiumProduct(
+                    id = if (yearly) PaywallPlanDefaults.yearlyProductId else PaywallPlanDefaults.monthlyProductId,
+                    title = productDetails.title,
+                    formattedPrice = offer.recurringPhase.formattedPrice,
+                    offerToken = offer.offerToken,
+                    planKind = if (yearly) PremiumPlanKind.Yearly else PremiumPlanKind.Monthly,
+                    recurringPeriod = offer.recurringPhase.period,
+                    freeTrialPeriod = offer.freeTrialPeriod,
+                    offer = offer,
                 )
+                product.id to (productDetails to product)
+            }
+        }.groupBy({ it.first }, { it.second }).mapNotNull { (id, rows) ->
+            rows.singleOrNull()?.let { id to it }
+        }.toMap()
+        catalogLoadedAt = nowMillis()
+        mutableProductsById.value = entries.mapValues { it.value.second }
+        mutableCatalogStatus.value = when {
+            catalog == null -> PremiumCatalogStatus.ConnectionError
+            entries.isEmpty() -> PremiumCatalogStatus.Unavailable
+            entries.size == 1 -> PremiumCatalogStatus.Partial
+            else -> PremiumCatalogStatus.Available
+        }
+    }
+
+    private suspend fun queryProductDetails(): List<ProductDetails>? = withTimeoutOrNull(BILLING_REQUEST_MILLIS) {
+        suspendCancellableCoroutine { continuation ->
+            val product = QueryProductDetailsParams.Product.newBuilder()
+                .setProductId(PaywallPlanDefaults.subscriptionProductId).setProductType(BillingClient.ProductType.SUBS)
+                .build()
+            val params = QueryProductDetailsParams.newBuilder().setProductList(listOf(product)).build()
+            billingClient.queryProductDetailsAsync(params) { result, details ->
+                if (continuation.isActive) {
+                    continuation.resume(when (result.responseCode) {
+                        BillingClient.BillingResponseCode.OK -> details.productDetailsList
+                        BillingClient.BillingResponseCode.ITEM_UNAVAILABLE -> emptyList()
+                        else -> null
+                    })
+                }
             }
         }
     }
 
-    // Un producto de Play Console puede tener varios base plans (mensual, anual…).
-    // Esta función los expande en un PremiumProduct por cada periodo de facturación distinto,
-    // eligiendo la oferta con prueba gratis si existe.
-    private fun expandProductDetails(productDetails: ProductDetails): List<PremiumProduct> {
-        val offers = productDetails.subscriptionOfferDetails.orEmpty()
-        val offersByPeriod = offers.groupBy { offer ->
-            offer.pricingPhases.pricingPhaseList
-                .lastOrNull { phase -> phase.priceAmountMicros > 0L }
-                ?.billingPeriod
-                ?: offer.pricingPhases.pricingPhaseList.lastOrNull()?.billingPeriod
-        }
-        return offersByPeriod.mapNotNull { (_, periodOffers) ->
-            val selectedOffer = periodOffers.firstOrNull { offer ->
-                offer.pricingPhases.pricingPhaseList.any { phase -> phase.priceAmountMicros == 0L }
-            } ?: periodOffers.firstOrNull() ?: return@mapNotNull null
-            toPremiumProductFromOffer(productDetails, selectedOffer)
-        }
-    }
-
-    private fun toPremiumProductFromOffer(
+    private fun toPremiumOffer(
         productDetails: ProductDetails,
         offer: ProductDetails.SubscriptionOfferDetails,
-    ): PremiumProduct? {
-        val recurringPhase = offer.pricingPhases.pricingPhaseList
-            .lastOrNull { phase -> phase.priceAmountMicros > 0L }
-            ?: offer.pricingPhases.pricingPhaseList.lastOrNull()
-            ?: return null
-        val freeTrialPhase = offer.pricingPhases.pricingPhaseList
-            .firstOrNull { phase -> phase.priceAmountMicros == 0L }
-
-        val planKind = inferPlanKind(recurringPhase.billingPeriod)
-        val virtualId = when (planKind) {
-            PremiumPlanKind.Yearly -> PaywallPlanDefaults.yearlyProductId
-            PremiumPlanKind.Monthly -> PaywallPlanDefaults.monthlyProductId
-            else -> return null
-        }
-
-        return PremiumProduct(
-            id = virtualId,
-            title = productDetails.title,
-            formattedPrice = recurringPhase.formattedPrice,
+    ): PremiumOffer? {
+        return PremiumOffer(
+            productId = productDetails.productId,
+            basePlanId = offer.basePlanId,
+            offerId = offer.offerId,
             offerToken = offer.offerToken,
-            planKind = planKind,
-            recurringPeriod = recurringPhase.billingPeriod.toBillingPeriod(),
-            freeTrialPeriod = freeTrialPhase?.billingPeriod?.toBillingPeriod(),
+            phases = offer.pricingPhases.pricingPhaseList.map { phase ->
+                val period = phase.billingPeriod.toBillingPeriod() ?: return null
+                PremiumPricePhase(
+                    phase.formattedPrice, phase.priceAmountMicros, phase.priceCurrencyCode, period,
+                    phase.billingCycleCount, phase.recurrenceMode == ProductDetails.RecurrenceMode.INFINITE_RECURRING,
+                )
+            },
         )
     }
 
-    private fun inferPlanKind(billingPeriod: String): PremiumPlanKind = when {
-        billingPeriod.contains("Y") -> PremiumPlanKind.Yearly
-        billingPeriod.contains("M") -> PremiumPlanKind.Monthly
-        else -> PremiumPlanKind.Other
-    }
-
-    private suspend fun reconcileEntitlements(): Boolean =
-        refreshOwnedPurchases() ?: isPro.first()
-
-    private suspend fun refreshOwnedPurchases(): Boolean? = reconciliationMutex.withLock {
-        if (!ensureConnection()) return@withLock null
-        val purchases = queryCurrentPurchases() ?: return@withLock null
-        val activePremiumPurchases = purchases.filter { it.isConfirmedPremium() }
-        acknowledgementMutex.withLock {
-            activePurchases.clear()
-            activePremiumPurchases.forEach { purchase ->
-                activePurchases[purchase.purchaseToken] = purchase
-                if (purchase.isAcknowledged) acknowledgedTokens += purchase.purchaseToken
+    // No SDK round trip under reconciliationMutex: a purchase callback must be able to
+    // invalidate this query and grant access even if Play never delivers the query callback.
+    private suspend fun refreshOwnedPurchases(): Boolean? {
+        if (!ensureConnection()) return null
+        val revision = reconciliationMutex.withLock { ++ownershipRevision }
+        val purchases = queryCurrentPurchases() ?: return null
+        return reconciliationMutex.withLock {
+            if (revision != ownershipRevision) return@withLock null
+            val activePremiumPurchases = purchases.filter { it.isConfirmedPremium() }
+            acknowledgementMutex.withLock {
+                val previousTokens = activePurchases.keys.toSet()
+                activePurchases.clear()
+                activePremiumPurchases.forEach { purchase ->
+                    if (purchase.purchaseToken !in previousTokens) deferredAcknowledgements -= purchase.purchaseToken
+                    activePurchases[purchase.purchaseToken] = purchase
+                    if (purchase.isAcknowledged) acknowledgedTokens += purchase.purchaseToken
+                }
             }
+            val hasPro = activePremiumPurchases.isNotEmpty()
+            // Entitlement follows Play ownership, not the acknowledgment network response.
+            try {
+                updateCachedIsPro(hasPro)
+            } finally {
+                activePremiumPurchases.forEach { acknowledgeIfNeeded(it) }
+            }
+            pendingPurchaseMutex.withLock {
+                observedPending.value = purchases.any { it.isPendingPremium() }
+                if (hasPro) {
+                    pendingPurchaseResult?.complete(PremiumPurchaseResult.Success)
+                    pendingPurchaseResult = null
+                }
+                mutableCheckoutBlocked.value = pendingPurchaseResult != null || observedPending.value
+            }
+            hasPro
         }
-        val hasPro = activePremiumPurchases.isNotEmpty()
-        // Entitlement follows Play ownership, not the acknowledgment network response.
-        try {
-            updateCachedIsPro(hasPro)
-        } finally {
-            activePremiumPurchases.forEach { acknowledgeIfNeeded(it) }
-        }
-        hasPro
     }
 
-    private suspend fun queryCurrentPurchases(): List<Purchase>? = suspendCancellableCoroutine { continuation ->
-        val params = QueryPurchasesParams.newBuilder()
-            .setProductType(BillingClient.ProductType.SUBS)
-            .build()
-
-        billingClient.queryPurchasesAsync(params) { billingResult, purchasesList ->
-            if (continuation.isActive) {
-                continuation.resume(
-                    if (billingResult.responseCode == BillingClient.BillingResponseCode.OK) {
-                        purchasesList
-                    } else {
-                        null
-                    }
-                )
+    private suspend fun queryCurrentPurchases(): List<Purchase>? = withTimeoutOrNull(BILLING_REQUEST_MILLIS) {
+        suspendCancellableCoroutine { continuation ->
+            val params = QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.SUBS).build()
+            billingClient.queryPurchasesAsync(params) { result, purchases ->
+                if (continuation.isActive) {
+                    continuation.resume(purchases.takeIf { result.responseCode == BillingClient.BillingResponseCode.OK })
+                }
             }
         }
     }
@@ -421,7 +468,13 @@ class BillingPremiumStateRepository internal constructor(
             if (current == null || !current.isConfirmedPremium()) return false
             // Await Billing's callback before retrying; cancelling a local wait cannot
             // cancel the SDK request and could overlap acknowledgments for this token.
-            val result = if (ensureConnection()) acknowledgeOnce(token)
+            val result = if (ensureConnection()) {
+                acknowledgementMutex.withLock {
+                    if (token in acknowledgedTokens) return true
+                    if (activePurchases[token]?.isConfirmedPremium() != true) return false
+                }
+                acknowledgeOnce(token)
+            }
                 else BillingResult.newBuilder()
                     .setResponseCode(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED).build()
 
@@ -454,6 +507,9 @@ class BillingPremiumStateRepository internal constructor(
         purchaseState == Purchase.PurchaseState.PURCHASED && purchaseToken.isNotBlank() &&
             products.any { it in PaywallPlanDefaults.proProductIds }
 
+    private fun Purchase.isPendingPremium(): Boolean =
+        purchaseState == Purchase.PurchaseState.PENDING && products.any { it in PaywallPlanDefaults.proProductIds }
+
     private suspend fun acknowledgeOnce(token: String): BillingResult =
         suspendCancellableCoroutine { continuation ->
             val params = AcknowledgePurchaseParams.newBuilder()
@@ -472,25 +528,23 @@ class BillingPremiumStateRepository internal constructor(
             return@withLock true
         }
 
-        suspendCancellableCoroutine { continuation ->
-            billingClient.startConnection(
-                object : BillingClientStateListener {
-                    override fun onBillingSetupFinished(billingResult: BillingResult) {
-                        if (continuation.isActive) {
-                            continuation.resume(
-                                billingResult.responseCode == BillingClient.BillingResponseCode.OK
-                            )
+        withTimeoutOrNull(BILLING_REQUEST_MILLIS) {
+            suspendCancellableCoroutine { continuation ->
+                billingClient.startConnection(
+                    object : BillingClientStateListener {
+                        override fun onBillingSetupFinished(billingResult: BillingResult) {
+                            if (continuation.isActive) {
+                                continuation.resume(billingResult.responseCode == BillingClient.BillingResponseCode.OK)
+                            }
                         }
-                    }
 
-                    override fun onBillingServiceDisconnected() {
-                        if (continuation.isActive) {
-                            continuation.resume(false)
+                        override fun onBillingServiceDisconnected() {
+                            if (continuation.isActive) continuation.resume(false)
                         }
-                    }
-                }
-            )
-        }
+                    },
+                )
+            }
+        } ?: false
     }
 
     private suspend fun clearPendingPurchaseResult(
@@ -499,6 +553,7 @@ class BillingPremiumStateRepository internal constructor(
         pendingPurchaseMutex.withLock {
             if (pendingPurchaseResult === deferred) {
                 pendingPurchaseResult = null
+                mutableCheckoutBlocked.value = observedPending.value
             }
         }
     }
@@ -510,8 +565,15 @@ class BillingPremiumStateRepository internal constructor(
     }
 
     private suspend fun updateCachedIsPro(isPro: Boolean) {
-        preferences.edit { preferences ->
-            preferences[PreferencesKeys.cachedIsPro] = isPro
+        val verifiedAt = nowMillis()
+        verifiedOwnership.value = isPro to verifiedAt
+        try {
+            preferences.edit { preferences ->
+                preferences[PreferencesKeys.cachedIsPro] = isPro
+                preferences[PreferencesKeys.proVerifiedAtMillis] = verifiedAt
+            }
+        } catch (_: IOException) {
+            // In-memory verification remains valid; a fresh query repairs persisted state.
         }
     }
 }
@@ -533,7 +595,10 @@ private fun String.toBillingPeriod(): BillingPeriod? {
         match.groups[3]?.value?.toIntOrNull()?.let { BillingPeriod(it, BillingPeriodUnit.Week) },
         match.groups[4]?.value?.toIntOrNull()?.let { BillingPeriod(it, BillingPeriodUnit.Day) },
     )
-    return value.firstOrNull()
+    return value.singleOrNull()?.takeIf { it.value > 0 }
 }
 
 private val ISO_PERIOD_REGEX = Regex("^P(?:(\\d+)Y)?(?:(\\d+)M)?(?:(\\d+)W)?(?:(\\d+)D)?$")
+private const val BILLING_REQUEST_MILLIS = 12_000L
+private const val CATALOG_MILLIS = 60_000L
+private const val OFFLINE_PRO_MILLIS = 24 * 60 * 60 * 1_000L

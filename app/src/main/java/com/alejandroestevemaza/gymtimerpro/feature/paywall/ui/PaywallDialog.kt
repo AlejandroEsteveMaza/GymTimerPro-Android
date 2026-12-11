@@ -58,9 +58,11 @@ import com.alejandroestevemaza.gymtimerpro.core.designsystem.component.PrimaryCt
 import com.alejandroestevemaza.gymtimerpro.core.designsystem.theme.GymTheme
 import com.alejandroestevemaza.gymtimerpro.core.model.BillingPeriod
 import com.alejandroestevemaza.gymtimerpro.core.model.BillingPeriodUnit
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumCatalogStatus
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPlanKind
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumProduct
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPurchaseError
+import com.alejandroestevemaza.gymtimerpro.core.model.annualSavingsPercent
 import com.alejandroestevemaza.gymtimerpro.data.preferences.AppContainer
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallConfig
 import com.alejandroestevemaza.gymtimerpro.feature.paywall.model.PaywallCopySpec
@@ -104,8 +106,11 @@ fun PaywallDialog(
         onSelectProduct = paywallViewModel::onSelectProduct,
         onDismissError = paywallViewModel::onDismissError,
         onDismissInfo = paywallViewModel::onDismissInfo,
-        onPurchase = { activity -> paywallViewModel.onPurchase(activity) },
+        onPurchase = { activity ->
+            paywallViewModel.onPurchase(activity, uiState.products.firstOrNull { it.id == uiState.selectedProductId })
+        },
         onRestore = paywallViewModel::onRestore,
+        onRetry = paywallViewModel::refresh,
     )
 }
 
@@ -120,13 +125,19 @@ private fun PaywallDialogContent(
     onDismissInfo: () -> Unit,
     onPurchase: (Activity) -> Unit,
     onRestore: () -> Unit,
+    onRetry: () -> Unit,
 ) {
     val copySpec = uiState.request.infoLevel.copySpec()
 
     if (uiState.purchaseError != null) {
         AlertDialog(
             onDismissRequest = onDismissError,
-            title = { Text(text = stringResource(R.string.paywall_error_title)) },
+            title = {
+                val info = uiState.purchaseError in setOf(
+                    PremiumPurchaseError.Reconciling, PremiumPurchaseError.Pending, PremiumPurchaseError.UserCancelled,
+                )
+                Text(stringResource(if (info) R.string.paywall_info_title else R.string.paywall_error_title))
+            },
             text = { Text(text = stringResource(uiState.purchaseError.messageRes())) },
             confirmButton = {
                 TextButton(onClick = onDismissError) {
@@ -169,6 +180,7 @@ private fun PaywallDialogContent(
             onSelectProduct = onSelectProduct,
             onPurchase = onPurchase,
             onRestore = onRestore,
+            onRetry = onRetry,
         )
     }
 }
@@ -183,6 +195,7 @@ internal fun PaywallScreenContent(
     onSelectProduct: (String) -> Unit,
     onPurchase: (Activity) -> Unit,
     onRestore: () -> Unit,
+    onRetry: () -> Unit = {},
 ) {
     val locale = remember { Locale.getDefault() }
     val uriHandler = LocalUriHandler.current
@@ -237,23 +250,20 @@ internal fun PaywallScreenContent(
                     uiState = uiState,
                 )
 
-                // Include section (Detailed level only)
-                if (copySpec.includeSectionTitleRes != null && copySpec.includeItemRes.isNotEmpty()) {
-                    PaywallIncludeSection(copySpec = copySpec)
-                }
-
                 // Plans section
                 PaywallPlansSection(
                     uiState = uiState,
                     copySpec = copySpec,
                     locale = locale,
                     onSelectProduct = onSelectProduct,
+                    onRetry = onRetry,
                 )
 
                 // CTA + secondary + trust
                 PaywallActions(
                     uiState = uiState,
                     copySpec = copySpec,
+                    locale = locale,
                     onPurchase = {
                         if (activity != null) {
                             onPurchase(activity)
@@ -264,7 +274,6 @@ internal fun PaywallScreenContent(
 
                 // Restore + legal + links — single consolidated section
                 PaywallFooter(
-                    copySpec = copySpec,
                     config = config,
                     isProcessing = uiState.isProcessing,
                     onRestore = onRestore,
@@ -328,12 +337,12 @@ private fun PaywallHero(
                 verticalArrangement = Arrangement.spacedBy(GymTheme.spacing.s6),
             ) {
                 Text(
-                    text = stringResource(copySpec.titleRes),
+                    text = stringResource(R.string.pro_verified_title),
                     style = GymTheme.type.title2Bold,
                     color = GymTheme.colors.textPrimary,
                 )
                 Text(
-                    text = stringResource(copySpec.subtitleRes),
+                    text = stringResource(R.string.pro_verified_description, uiState.request.dailyLimit),
                     style = GymTheme.type.subheadlineRegular,
                     color = GymTheme.colors.textSecondary,
                 )
@@ -365,7 +374,7 @@ private fun PaywallHero(
                     style = GymTheme.type.footnoteSemibold,
                     color = GymTheme.colors.textSecondary,
                 )
-                copySpec.bulletRes.take(3).forEach { bulletRes ->
+                listOf(R.string.pro_verified_benefit).forEach { bulletRes ->
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(GymTheme.spacing.s10),
                         verticalAlignment = Alignment.Top,
@@ -437,16 +446,15 @@ private fun PaywallPlansSection(
     copySpec: PaywallCopySpec,
     locale: Locale,
     onSelectProduct: (String) -> Unit,
+    onRetry: () -> Unit,
 ) {
-    val trialTemplate = stringResource(R.string.paywall_trial_incentive_format)
     val genericPeriodText = stringResource(R.string.paywall_period_generic)
-    val trialText = remember(uiState.products, locale, trialTemplate) {
-        trialBannerText(
-            products = uiState.products,
-            locale = locale,
-            trialTemplate = trialTemplate,
-        )
-    }
+    val selectedOffer = uiState.products.firstOrNull { it.id == uiState.selectedProductId }?.offer
+    val trialText = selectedOffer?.freeTrialPeriod?.let { period ->
+        stringResource(R.string.paywall_trial_incentive_format, formatFullPeriod(locale, period).orEmpty())
+    }?.takeUnless { uiState.isLoadingProducts }
+    val offers = uiState.products.mapNotNull(PremiumProduct::offer)
+    val savings = if (offers.size == 2) annualSavingsPercent(offers[1], offers[0]) else null
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -489,13 +497,27 @@ private fun PaywallPlansSection(
             }
         }
 
-        if (uiState.products.isEmpty()) {
+        val catalogMessage = when {
+            uiState.isLoadingProducts || (uiState.catalogStatus == PremiumCatalogStatus.Loading && uiState.products.isEmpty()) ->
+                R.string.paywall_price_loading
+            uiState.catalogStatus == PremiumCatalogStatus.ConnectionError -> R.string.pro_connection_error
+            uiState.catalogStatus == PremiumCatalogStatus.Unavailable -> R.string.paywall_error_product_unavailable
+            uiState.catalogStatus == PremiumCatalogStatus.Partial -> R.string.pro_catalog_partial
+            else -> null
+        }
+        if (catalogMessage != null) {
             Text(
-                text = stringResource(R.string.paywall_price_loading),
+                text = stringResource(catalogMessage),
                 style = GymTheme.type.subheadlineRegular,
                 color = GymTheme.colors.textSecondary,
             )
-        } else {
+            if (!uiState.isLoadingProducts && uiState.catalogStatus != PremiumCatalogStatus.Loading) {
+                TextButton(onClick = onRetry, enabled = !uiState.isProcessing) {
+                    Text(stringResource(R.string.pro_retry))
+                }
+            }
+        }
+        if (uiState.products.isNotEmpty()) {
             uiState.products.forEach { product ->
                 val label = when (product.planKind) {
                     PremiumPlanKind.Yearly -> stringResource(copySpec.annualLabelRes)
@@ -503,7 +525,9 @@ private fun PaywallPlansSection(
                     PremiumPlanKind.Other -> product.title
                 }
                 val badge = when (product.planKind) {
-                    PremiumPlanKind.Yearly -> stringResource(copySpec.annualBadgeRes)
+                    PremiumPlanKind.Yearly -> savings?.let {
+                        stringResource(R.string.pro_annual_savings, NumberFormat.getPercentInstance(locale).format(it / 100.0))
+                    }
                     PremiumPlanKind.Monthly -> copySpec.monthlyBadgeRes?.let { stringResource(it) }
                     PremiumPlanKind.Other -> null
                 }
@@ -534,22 +558,45 @@ private fun PaywallPlansSection(
 private fun PaywallActions(
     uiState: PaywallUiState,
     copySpec: PaywallCopySpec,
+    locale: Locale,
     onPurchase: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val selected = uiState.products.firstOrNull { it.id == uiState.selectedProductId }
+    val offer = selected?.offer
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(GymTheme.spacing.s10),
     ) {
         PrimaryCtaButton(
-            text = stringResource(copySpec.ctaPrimaryRes),
+            text = stringResource(
+                if (offer?.freeTrialPeriod != null && !uiState.isLoadingProducts)
+                    R.string.pro_start_trial else R.string.pro_subscribe,
+            ),
             onClick = onPurchase,
             state = when {
                 uiState.isProcessing -> GymComponentState.Loading
-                uiState.isLoadingProducts || uiState.selectedProductId == null -> GymComponentState.Disabled
+                uiState.isLoadingProducts || selected == null || uiState.checkoutBlocked -> GymComponentState.Disabled
                 else -> GymComponentState.Normal
             },
         )
+
+        if (offer != null && !uiState.isLoadingProducts) {
+            offer.phases.dropLast(1).forEach { phase ->
+                val duration = formatFullPeriod(locale, phase.period).orEmpty()
+                val text = if (phase.amountMicros == 0L) {
+                    stringResource(R.string.paywall_trial_incentive_format, duration)
+                } else {
+                    stringResource(R.string.pro_intro_price, phase.formattedPrice, duration, phase.cycles)
+                }
+                PaywallTermsLine(text)
+            }
+            val period = formatFullPeriod(locale, offer.recurringPhase.period).orEmpty()
+            PaywallTermsLine(stringResource(R.string.pro_renewal, offer.recurringPhase.formattedPrice, period))
+        }
+        if (uiState.checkoutBlocked && !uiState.isProcessing) {
+            PaywallTermsLine(stringResource(R.string.pro_purchase_reconciling))
+        }
 
         if (copySpec.ctaSecondaryRes != null) {
             TextButton(
@@ -565,14 +612,13 @@ private fun PaywallActions(
             }
         }
 
-        Text(
-            text = stringResource(copySpec.trustLineRes),
-            modifier = Modifier.fillMaxWidth(),
-            style = GymTheme.type.footnoteRegular,
-            color = GymTheme.colors.textSecondary,
-            textAlign = TextAlign.Center,
-        )
     }
+}
+
+@Composable
+private fun PaywallTermsLine(text: String) {
+    Text(text, Modifier.fillMaxWidth(), style = GymTheme.type.footnoteRegular,
+        color = GymTheme.colors.textSecondary, textAlign = TextAlign.Center)
 }
 
 // ── Footer ────────────────────────────────────────────────────────────────────
@@ -582,7 +628,6 @@ private fun PaywallActions(
 
 @Composable
 private fun PaywallFooter(
-    copySpec: PaywallCopySpec,
     config: PaywallConfig,
     isProcessing: Boolean,
     onRestore: () -> Unit,
@@ -599,21 +644,6 @@ private fun PaywallFooter(
         ) {
             Text(text = stringResource(R.string.paywall_button_restore))
         }
-
-        Text(
-            text = stringResource(copySpec.legalLine1Res),
-            modifier = Modifier.fillMaxWidth(),
-            style = GymTheme.type.captionRegular,
-            color = GymTheme.colors.textSecondary,
-            textAlign = TextAlign.Center,
-        )
-        Text(
-            text = stringResource(copySpec.legalLine2Res),
-            modifier = Modifier.fillMaxWidth(),
-            style = GymTheme.type.captionRegular,
-            color = GymTheme.colors.textSecondary,
-            textAlign = TextAlign.Center,
-        )
 
         Row(
             horizontalArrangement = Arrangement.spacedBy(GymTheme.spacing.s8),
@@ -674,32 +704,12 @@ private fun PremiumPurchaseError.messageRes(): Int = when (this) {
     PremiumPurchaseError.FailedVerification -> R.string.paywall_error_failed_verification
     PremiumPurchaseError.UserCancelled -> R.string.paywall_error_user_cancelled
     PremiumPurchaseError.Pending -> R.string.paywall_error_pending
+    PremiumPurchaseError.Reconciling -> R.string.pro_purchase_reconciling
+    PremiumPurchaseError.ConnectionUnavailable -> R.string.pro_connection_error
     PremiumPurchaseError.Unknown -> R.string.paywall_error_unknown
 }
 
 // ── Price / trial formatting ──────────────────────────────────────────────────
-
-private fun trialBannerText(
-    products: List<PremiumProduct>,
-    locale: Locale,
-    trialTemplate: String,
-): String? {
-    val annualPeriod = products.firstOrNull { it.planKind == PremiumPlanKind.Yearly }?.freeTrialPeriod
-    val monthlyPeriod = products.firstOrNull { it.planKind == PremiumPlanKind.Monthly }?.freeTrialPeriod
-    val selectedPeriod = when {
-        annualPeriod != null && monthlyPeriod != null && annualPeriod == monthlyPeriod -> annualPeriod
-        annualPeriod != null -> annualPeriod
-        else -> monthlyPeriod
-    } ?: return null
-
-    val formattedPeriod = formatFullPeriod(locale = locale, period = selectedPeriod)
-        ?: return null
-    return formatWithArgument(
-        locale = locale,
-        template = trialTemplate,
-        value = formattedPeriod,
-    )
-}
 
 private fun priceLine(
     product: PremiumProduct,
@@ -739,12 +749,6 @@ private fun formatFullPeriod(
     return MeasureFormat.getInstance(locale, MeasureFormat.FormatWidth.WIDE)
         .format(Measure(period.value, measureUnit))
 }
-
-private fun formatWithArgument(
-    locale: Locale,
-    template: String,
-    value: String,
-): String = String.format(locale, template, value)
 
 private fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this

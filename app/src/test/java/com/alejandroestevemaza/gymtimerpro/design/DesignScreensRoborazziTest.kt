@@ -11,6 +11,8 @@ import com.alejandroestevemaza.gymtimerpro.core.model.DayCompletionState
 import com.alejandroestevemaza.gymtimerpro.core.model.PeriodSummary
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPlanKind
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumProduct
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumOffer
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPricePhase
 import com.alejandroestevemaza.gymtimerpro.core.model.ProgressBadgeId
 import com.alejandroestevemaza.gymtimerpro.core.model.ProgressBadgeState
 import com.alejandroestevemaza.gymtimerpro.core.model.ProgressBucket
@@ -400,7 +402,21 @@ class DesignScreensRoborazziTest {
         PaywallScreenContent(
             uiState = PaywallUiState(
                 request = request,
-                products = sampleProducts,
+                products = sampleProducts.map { product ->
+                    val offer = product.offer
+                    if (product.planKind != PremiumPlanKind.Yearly || offer == null) product
+                    else product.copy(
+                        offerToken = "yearly_trial_token",
+                        freeTrialPeriod = BillingPeriod(1, BillingPeriodUnit.Week),
+                        offer = offer.copy(
+                            offerId = "fixture-trial",
+                            offerToken = "yearly_trial_token",
+                            phases = listOf(
+                                PremiumPricePhase("\$0.00", 0, "USD", BillingPeriod(1, BillingPeriodUnit.Week), 1, false),
+                            ) + offer.phases,
+                        ),
+                    )
+                },
                 selectedProductId = PaywallPlanDefaults.yearlyProductId,
             ),
             config = samplePaywallConfig,
@@ -439,7 +455,10 @@ private val sampleProducts = listOf(
         offerToken = "yearly_offer",
         planKind = PremiumPlanKind.Yearly,
         recurringPeriod = BillingPeriod(1, BillingPeriodUnit.Year),
-        freeTrialPeriod = BillingPeriod(7, BillingPeriodUnit.Day),
+        freeTrialPeriod = null,
+        offer = PremiumOffer("premium", "premium-yearly", null, "yearly_offer", listOf(
+            PremiumPricePhase("\$9.99", 9_990_000, "USD", BillingPeriod(1, BillingPeriodUnit.Year), 0, true),
+        )),
     ),
     PremiumProduct(
         id = PaywallPlanDefaults.monthlyProductId,
@@ -449,6 +468,9 @@ private val sampleProducts = listOf(
         planKind = PremiumPlanKind.Monthly,
         recurringPeriod = BillingPeriod(1, BillingPeriodUnit.Month),
         freeTrialPeriod = null,
+        offer = PremiumOffer("premium", "premium-monthly", null, "monthly_offer", listOf(
+            PremiumPricePhase("\$0.99", 990_000, "USD", BillingPeriod(1, BillingPeriodUnit.Month), 0, true),
+        )),
     ),
 )
 

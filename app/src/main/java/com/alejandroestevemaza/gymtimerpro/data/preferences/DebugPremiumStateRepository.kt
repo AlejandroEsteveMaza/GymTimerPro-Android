@@ -2,6 +2,7 @@ package com.alejandroestevemaza.gymtimerpro.data.preferences
 
 import android.app.Activity
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumProduct
+import com.alejandroestevemaza.gymtimerpro.core.model.PremiumCatalogStatus
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPurchaseError
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumPurchaseResult
 import com.alejandroestevemaza.gymtimerpro.core.model.PremiumRestoreResult
@@ -30,12 +31,15 @@ class DebugPremiumStateRepository : PremiumStateRepository {
 
     override val isLoading: StateFlow<Boolean> =
         MutableStateFlow(false).asStateFlow()
+    override val catalogStatus = MutableStateFlow(PremiumCatalogStatus.Unavailable).asStateFlow()
+    override val checkoutBlocked = MutableStateFlow(false).asStateFlow()
 
     override suspend fun refresh() = Unit
 
     override suspend fun purchase(
         activity: Activity,
         productId: String,
+        displayed: PremiumProduct?,
     ): PremiumPurchaseResult = PremiumPurchaseResult.Success
 
     override suspend fun restorePurchases(): PremiumRestoreResult =

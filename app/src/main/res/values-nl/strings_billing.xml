@@ -1,0 +1,14 @@
+<resources>
+    <string name="pro_verified_title">Train zonder daglimiet</string>
+    <string name="pro_verified_description">Train verder zonder de daglimiet van %1$d rustpauzes tussen sets.</string>
+    <string name="pro_verified_benefit">Start onbeperkt rustpauzes tussen sets.</string>
+    <string name="pro_subscribe">Abonneren</string>
+    <string name="pro_start_trial">Gratis proefperiode starten</string>
+    <string name="pro_renewal">Wordt verlengd voor %1$s per %2$s tot je opzegt in Google Play.</string>
+    <string name="pro_intro_price">%1$s per %2$s gedurende %3$d betaalcycli.</string>
+    <string name="pro_annual_savings">Bespaar %1$s op het reguliere tarief</string>
+    <string name="pro_catalog_partial">Slechts enkele abonnementen zijn beschikbaar.</string>
+    <string name="pro_connection_error">De controle via Google Play is niet gelukt. Probeer het opnieuw.</string>
+    <string name="pro_retry">Opnieuw proberen</string>
+    <string name="pro_purchase_reconciling">Je aankoop wordt nog gecontroleerd. Kijk in Google Play of herstel je aankoop voordat je het opnieuw probeert.</string>
+</resources>

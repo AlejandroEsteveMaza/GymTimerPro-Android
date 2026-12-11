@@ -26,13 +26,18 @@ data class PremiumProduct(
     val planKind: PremiumPlanKind,
     val recurringPeriod: BillingPeriod?,
     val freeTrialPeriod: BillingPeriod?,
+    val offer: PremiumOffer? = null,
 )
+
+enum class PremiumCatalogStatus { Loading, Available, Partial, ConnectionError, Unavailable }
 
 enum class PremiumPurchaseError {
     ProductUnavailable,
     FailedVerification,
     UserCancelled,
     Pending,
+    Reconciling,
+    ConnectionUnavailable,
     Unknown,
 }
 

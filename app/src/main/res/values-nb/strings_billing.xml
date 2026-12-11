@@ -1,0 +1,14 @@
+<resources>
+    <string name="pro_verified_title">Tren uten daglig grense</string>
+    <string name="pro_verified_description">Fortsett å trene uten den daglige grensen på %1$d pauser mellom sett.</string>
+    <string name="pro_verified_benefit">Ubegrensede pauser mellom sett.</string>
+    <string name="pro_subscribe">Abonner</string>
+    <string name="pro_start_trial">Start gratis prøveperiode</string>
+    <string name="pro_renewal">Fornyes for %1$s per %2$s til du sier opp i Google Play.</string>
+    <string name="pro_intro_price">%1$s per %2$s i %3$d betalingsperioder.</string>
+    <string name="pro_annual_savings">Spar %1$s sammenlignet med ordinær pris</string>
+    <string name="pro_catalog_partial">Bare noen abonnementer er tilgjengelige.</string>
+    <string name="pro_connection_error">Kunne ikke fullføre kontrollen hos Google Play. Prøv igjen.</string>
+    <string name="pro_retry">Prøv igjen</string>
+    <string name="pro_purchase_reconciling">Kjøpet ditt kontrolleres fortsatt. Sjekk Google Play eller gjenopprett kjøpet før du prøver igjen.</string>
+</resources>

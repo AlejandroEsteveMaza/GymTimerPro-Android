@@ -1,0 +1,14 @@
+<resources>
+    <string name="pro_verified_title">बिना दैनिक सीमा के ट्रेनिंग करें</string>
+    <string name="pro_verified_description">सेट के बीच रोज़ाना %1$d बार आराम की सीमा के बिना ट्रेनिंग जारी रखें।</string>
+    <string name="pro_verified_benefit">सेट के बीच कितनी भी बार रेस्ट टाइमर शुरू करें।</string>
+    <string name="pro_subscribe">सदस्यता लें</string>
+    <string name="pro_start_trial">मुफ़्त ट्रायल शुरू करें</string>
+    <string name="pro_renewal">Google Play में रद्द करने तक हर %2$s पर %1$s में अपने आप नवीनीकरण होगा।</string>
+    <string name="pro_intro_price">पहले %3$d बिलिंग चक्रों तक हर %2$s पर %1$s।</string>
+    <string name="pro_annual_savings">सामान्य दर की तुलना में %1$s बचाएँ</string>
+    <string name="pro_catalog_partial">केवल कुछ प्लान उपलब्ध हैं।</string>
+    <string name="pro_connection_error">Google Play पर पुष्टि पूरी नहीं हो सकी। फिर कोशिश करें।</string>
+    <string name="pro_retry">फिर कोशिश करें</string>
+    <string name="pro_purchase_reconciling">आपकी खरीदारी की पुष्टि जारी है। दोबारा कोशिश करने से पहले Google Play देखें या खरीदारी बहाल करें।</string>
+</resources>
