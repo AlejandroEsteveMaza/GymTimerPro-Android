@@ -1,6 +1,6 @@
 # RepBuzz Android Billing and paywall corrections
 
-**Status: local race fix tested; not production-ready.** Independent technical review and licensed Play verification are separate gates. This follow-up uses `docs/repbuzz-android-monetization-analytics-audit.md` as its source of technical requirements. That file and its diagnostic capture remain in the original worktree.
+**Status: partial; not production-ready.** The original two-query race is covered locally. Targeted review withheld approval because it identified a three-query regression; licensed Play verification is also pending. This follow-up uses `docs/repbuzz-android-monetization-analytics-audit.md` as its source of technical requirements. That file and its diagnostic capture remain in the original worktree.
 
 ## Initial state and evidence
 
@@ -54,6 +54,7 @@ The original checkout retains its version bump, notification and formatting chan
 - The stale-negative follow-up reproduced the temporary loss of Pro in **3/3 tests against `221101b`**. The corrected repository passed **50/50 Billing tests** and **83/83 full offline tests** across eight suites, with no failures or skips. The held-callback probes keep the newer query pending, then deliver confirmed ownership, verified absence, or pending-only ownership. Existing tests also cover an older valid Restore after a newer network failure, expiry without a valid cached entitlement, legitimate revocation, and acknowledgment recovery. All Play responses here came from the injected client, not Play Billing Lab.
 - The independent review found a missed pending-purchase safeguard in `f070ac3`. Its probe failed before the correction. The corrected repository treats pending as checkout evidence rather than entitlement evidence; the probe passes in both response orders and checks that a later verified empty result clears the block. The final rerun passed **51/51 Billing and 84/84 full offline tests** with no failures or skips.
 - Native review found that a failed newer query could suppress verified revocation and keep an obsolete pending marker. A combined probe reproduced both states on `6f0a6bd`; deferring absence until newer requests resolve passed **52/52 Billing and 85/85 full offline tests**, with no failures or skips.
+- **Technical approval:** the independent scoped recheck passed for `6f0a6bd`. The native targeted validator confirmed both intended fixes in `1114b6f`, but rejected the correction: with three overlapping queries, a deferred middle empty result can mask a valid purchase or pending evidence from the oldest response while the newest query is still in flight. These paths were traced in the frozen code but are not covered by the 85 tests. The one correction was consumed; no approval or acknowledgment receipt was issued.
 
 ## Changed surfaces and local commits
 
@@ -66,9 +67,11 @@ The original checkout retains its version bump, notification and formatting chan
 - `deb27fc` — bounded five-finding correction, with **80/80** local tests. Targeted review ended escalated on the stale-negative query regression. See [`odd/tasks/play-billing-paywall.md`](../odd/tasks/play-billing-paywall.md).
 - `f070ac3` — ownership ordering prevents an older empty result from revoking Pro.
 - `6f0a6bd` — preserves pending checkout safeguards without treating pending as entitlement.
+- `1114b6f` — applies deferred verified absence after newer checks fail; final targeted validation escalated the three-query regression.
 
 ## Remaining release gates
 
+- Fix and deterministically test the three-query ordering before requesting a production rollout. Keep applicable confirmed ownership and pending evidence distinct from a deferred absence.
 - Map production/internal artifacts to their exact source and signing provenance in **Play Console → App bundle explorer**. Confirm that the designated internal test build actually contains the correction before treating it as evidence.
 - In **Play Console → Settings → License testing**, confirm a designated account already has access; verify the internal track and opt-in without changing them. On an isolated Play-enabled device, sign in only with that account, use Play Billing Lab and verify that checkout offers a Google test payment method. Stop before checkout if it does not.
 - The candidate checkout contains no signed Billing-enabled artifact built from the follow-up commit. APK/AAB files in the original checkout predate this change; the debug APK also uses simulated Billing. To run real tests, provide or identify a signed, Billing-enabled artifact from the exact candidate and explicitly authorize use of an enrolled license-test account on a controlled Play-enabled device. If a matching build is not already available to that account, any new internal-track upload or account enrollment needs separate approval.
