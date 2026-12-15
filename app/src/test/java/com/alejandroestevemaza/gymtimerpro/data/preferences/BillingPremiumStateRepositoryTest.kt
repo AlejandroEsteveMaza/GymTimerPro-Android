@@ -309,6 +309,24 @@ class BillingPremiumStateRepositoryTest {
         assertPendingSurvivesFailedRefresh(failFirst = true)
     }
 
+    @Test
+    fun `verified absence takes effect after a newer query fails`() = runBlocking {
+        val f = fixture(listOf(purchase(acknowledged = true), purchase(token = "pending", pending = true)))
+        f.idle()
+        f.client.holdOwnershipQueries = true
+        val restore = async { f.repository.restorePurchases() }
+        val older = withTimeout(3_000) { f.client.heldOwnershipQueries.receive() }
+        val refresh = launch { f.repository.refresh() }
+        val newer = withTimeout(3_000) { f.client.heldOwnershipQueries.receive() }
+        older.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.OK), emptyList())
+        withTimeout(3_000) { restore.await() }
+        assertEquals(true to true, f.repository.isPro.first() to f.repository.checkoutBlocked.value)
+        newer.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.NETWORK_ERROR), emptyList())
+        withTimeout(3_000) { refresh.join() }
+        assertEquals(false to false, f.repository.isPro.first() to f.repository.checkoutBlocked.value)
+        assertTrue(f.client.tokens.isEmpty())
+    }
+
     private suspend fun assertPendingSurvivesFailedRefresh(failFirst: Boolean) = coroutineScope {
         val f = fixture()
         f.idle()
