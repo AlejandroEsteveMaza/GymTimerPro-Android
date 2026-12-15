@@ -281,6 +281,58 @@ class BillingPremiumStateRepositoryTest {
     }
 
     @Test
+    fun `older empty response cannot remove Pro before the newer query confirms ownership`() = runBlocking {
+        assertOlderEmptyDoesNotClearPro(
+            latest = listOf(purchase(token = "renewed", acknowledged = false)),
+            expectsPro = true,
+            expectsPending = false,
+        )
+    }
+
+    @Test
+    fun `newest verified empty response revokes Pro after ignoring the older empty response`() = runBlocking {
+        assertOlderEmptyDoesNotClearPro(latest = emptyList(), expectsPro = false, expectsPending = false)
+    }
+
+    @Test
+    fun `newest pending purchase removes stale Pro without acknowledging or relaunching`() = runBlocking {
+        assertOlderEmptyDoesNotClearPro(
+            latest = listOf(purchase(token = "pending", pending = true)),
+            expectsPro = false,
+            expectsPending = true,
+        )
+    }
+
+    private suspend fun assertOlderEmptyDoesNotClearPro(
+        latest: List<Purchase>,
+        expectsPro: Boolean,
+        expectsPending: Boolean,
+    ) = coroutineScope {
+        val f = fixture(listOf(purchase(acknowledged = true)))
+        f.idle()
+        f.client.holdOwnershipQueries = true
+        val older = async { f.repository.restorePurchases() }
+        val olderCallback = withTimeout(3_000) { f.client.heldOwnershipQueries.receive() }
+        val latestRefresh = launch { f.repository.refresh() }
+        val latestCallback = withTimeout(3_000) { f.client.heldOwnershipQueries.receive() }
+
+        olderCallback.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.OK), emptyList())
+        val olderResult = withTimeout(3_000) { older.await() }
+        assertTrue("A superseded empty result must not remove verified Pro", f.repository.isPro.first())
+        assertTrue("A superseded empty result must not report verified absence", olderResult is PremiumRestoreResult.Failure)
+        assertTrue(latestRefresh.isActive)
+
+        f.client.owned = latest
+        f.client.holdOwnershipQueries = false
+        latestCallback.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.OK), latest)
+        latestRefresh.join()
+        f.idle()
+        assertEquals(expectsPro, f.repository.isPro.first())
+        assertEquals(expectsPending, f.repository.checkoutBlocked.value)
+        assertEquals(if (expectsPro) listOf("renewed") else emptyList<String>(), f.client.tokens.toList())
+    }
+
+    @Test
     fun `missing acknowledgment callback defers only until the next fresh ownership check`() = runBlocking {
         val f = fixture(listOf(purchase()), holdAcknowledgments = true)
         f.nextAcknowledgment()

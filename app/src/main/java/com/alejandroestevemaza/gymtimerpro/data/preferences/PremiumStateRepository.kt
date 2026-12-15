@@ -412,10 +412,13 @@ class BillingPremiumStateRepository internal constructor(
         val revision = reconciliationMutex.withLock { ++ownershipRevision }
         val purchases = queryCurrentPurchases() ?: return null
         return reconciliationMutex.withLock {
-            // Only a newer successfully applied observation supersedes this response.
             if (revision < appliedOwnershipRevision) return@withLock null
-            appliedOwnershipRevision = revision
             val activePremiumPurchases = purchases.filter { it.isConfirmedPremium() }
+            val hasPro = activePremiumPurchases.isNotEmpty()
+            // Only the latest started query can establish absence. Older positive
+            // evidence can still apply when no newer observation has been accepted.
+            if (!hasPro && revision != ownershipRevision) return@withLock null
+            appliedOwnershipRevision = revision
             acknowledgementMutex.withLock {
                 val previousTokens = activePurchases.keys.toSet()
                 activePurchases.clear()
@@ -425,7 +428,6 @@ class BillingPremiumStateRepository internal constructor(
                     if (purchase.isAcknowledged) acknowledgedTokens += purchase.purchaseToken
                 }
             }
-            val hasPro = activePremiumPurchases.isNotEmpty()
             // Entitlement follows Play ownership, not the acknowledgment network response.
             try {
                 updateCachedIsPro(hasPro)
