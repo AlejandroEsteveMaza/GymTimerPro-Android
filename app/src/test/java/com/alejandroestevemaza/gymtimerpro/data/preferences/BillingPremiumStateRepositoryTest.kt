@@ -303,6 +303,45 @@ class BillingPremiumStateRepositoryTest {
         )
     }
 
+    @Test
+    fun `pending ownership still blocks checkout when a newer query fails`() = runBlocking {
+        assertPendingSurvivesFailedRefresh(failFirst = false)
+        assertPendingSurvivesFailedRefresh(failFirst = true)
+    }
+
+    private suspend fun assertPendingSurvivesFailedRefresh(failFirst: Boolean) = coroutineScope {
+        val f = fixture()
+        f.idle()
+        val pending = listOf(purchase(pending = true))
+        f.client.holdOwnershipQueries = true
+        val restore = async { f.repository.restorePurchases() }
+        val older = withTimeout(3_000) { f.client.heldOwnershipQueries.receive() }
+        val refresh = launch { f.repository.refresh() }
+        val newer = withTimeout(3_000) { f.client.heldOwnershipQueries.receive() }
+
+        suspend fun failRefresh() {
+            newer.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.NETWORK_ERROR), emptyList())
+            withTimeout(3_000) { refresh.join() }
+        }
+        if (failFirst) failRefresh()
+        older.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.OK), pending)
+        withTimeout(3_000) { restore.await() }
+        if (!failFirst) failRefresh()
+
+        f.client.holdOwnershipQueries = false
+        f.client.queryCode = BillingClient.BillingResponseCode.NETWORK_ERROR
+        f.client.launchCode = BillingClient.BillingResponseCode.ITEM_UNAVAILABLE
+        val checkout = f.repository.purchase(Activity(), PaywallPlanDefaults.yearlyProductId)
+        assertEquals(0, f.client.launchCount)
+        assertEquals(PremiumPurchaseResult.Failure(PremiumPurchaseError.Pending), checkout)
+        assertFalse(f.repository.isPro.first())
+        assertTrue(f.client.tokens.isEmpty())
+        f.client.queryCode = BillingClient.BillingResponseCode.OK
+        f.client.owned = emptyList()
+        assertEquals(PremiumRestoreResult.NothingToRestore, f.repository.restorePurchases())
+        assertFalse(f.repository.checkoutBlocked.value)
+    }
+
     private suspend fun assertOlderEmptyDoesNotClearPro(
         latest: List<Purchase>,
         expectsPro: Boolean,

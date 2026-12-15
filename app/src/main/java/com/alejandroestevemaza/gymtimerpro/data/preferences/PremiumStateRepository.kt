@@ -107,6 +107,7 @@ class BillingPremiumStateRepository internal constructor(
     private val verifiedOwnership = MutableStateFlow<Pair<Boolean, Long>?>(null)
     private var ownershipRevision = 0L // Guarded by reconciliationMutex.
     private var appliedOwnershipRevision = 0L
+    private var pendingOwnershipRevision = 0L // Guarded by reconciliationMutex.
     private var catalogLoadedAt = 0L
     private var entries = emptyMap<String, Pair<ProductDetails, PremiumProduct>>()
     private var pendingPurchaseResult: CompletableDeferred<PremiumPurchaseResult>? = null
@@ -308,10 +309,7 @@ class BillingPremiumStateRepository internal constructor(
         if (confirmed.isEmpty()) {
             if (premiumPurchases.any { it.isPendingPremium() }) {
                 appliedOwnershipRevision = ++ownershipRevision
-                pendingPurchaseMutex.withLock {
-                    observedPending.value = true
-                    mutableCheckoutBlocked.value = true
-                }
+                applyCheckoutOwnership(appliedOwnershipRevision, hasPending = true, hasPro = false)
                 return@withLock PremiumPurchaseResult.Failure(PremiumPurchaseError.Pending)
             }
             return@withLock PremiumPurchaseResult.Failure(PremiumPurchaseError.FailedVerification)
@@ -415,9 +413,14 @@ class BillingPremiumStateRepository internal constructor(
             if (revision < appliedOwnershipRevision) return@withLock null
             val activePremiumPurchases = purchases.filter { it.isConfirmedPremium() }
             val hasPro = activePremiumPurchases.isNotEmpty()
+            val hasPending = purchases.any { it.isPendingPremium() }
             // Only the latest started query can establish absence. Older positive
             // evidence can still apply when no newer observation has been accepted.
-            if (!hasPro && revision != ownershipRevision) return@withLock null
+            if (!hasPro && revision != ownershipRevision) {
+                // Pending is evidence for blocking another checkout, not for revoking Pro.
+                if (hasPending) applyCheckoutOwnership(revision, hasPending = true, hasPro = false)
+                return@withLock null
+            }
             appliedOwnershipRevision = revision
             acknowledgementMutex.withLock {
                 val previousTokens = activePurchases.keys.toSet()
@@ -434,15 +437,24 @@ class BillingPremiumStateRepository internal constructor(
             } finally {
                 activePremiumPurchases.forEach { acknowledgeIfNeeded(it) }
             }
-            pendingPurchaseMutex.withLock {
-                observedPending.value = purchases.any { it.isPendingPremium() }
-                if (hasPro) {
-                    pendingPurchaseResult?.complete(PremiumPurchaseResult.Success)
-                    pendingPurchaseResult = null
-                }
-                mutableCheckoutBlocked.value = pendingPurchaseResult != null || observedPending.value
-            }
+            applyCheckoutOwnership(revision, hasPending, hasPro)
             hasPro
+        }
+    }
+
+    // Called with reconciliationMutex held. Older positive snapshots cannot clear
+    // pending checkout evidence that was observed by a newer query.
+    private suspend fun applyCheckoutOwnership(revision: Long, hasPending: Boolean, hasPro: Boolean) {
+        pendingPurchaseMutex.withLock {
+            if (revision >= pendingOwnershipRevision) {
+                pendingOwnershipRevision = revision
+                observedPending.value = hasPending
+            }
+            if (hasPro) {
+                pendingPurchaseResult?.complete(PremiumPurchaseResult.Success)
+                pendingPurchaseResult = null
+            }
+            mutableCheckoutBlocked.value = pendingPurchaseResult != null || observedPending.value
         }
     }
 
