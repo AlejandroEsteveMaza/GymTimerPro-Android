@@ -327,6 +327,47 @@ class BillingPremiumStateRepositoryTest {
         assertTrue(f.client.tokens.isEmpty())
     }
 
+    @Test
+    fun `three overlapping queries preserve confirmed ownership while absence is deferred`() = runBlocking {
+        assertEvidenceSurvivesDeferredAbsence(pending = false)
+    }
+
+    @Test
+    fun `three overlapping queries preserve pending checkout evidence while absence is deferred`() = runBlocking {
+        assertEvidenceSurvivesDeferredAbsence(pending = true)
+    }
+
+    private suspend fun assertEvidenceSurvivesDeferredAbsence(pending: Boolean) = coroutineScope {
+        val f = fixture()
+        f.idle()
+        f.client.holdOwnershipQueries = true
+        val oldest = async { f.repository.restorePurchases() }
+        val oldestCallback = withTimeout(3_000) { f.client.heldOwnershipQueries.receive() }
+        val middle = async { f.repository.restorePurchases() }
+        val middleCallback = withTimeout(3_000) { f.client.heldOwnershipQueries.receive() }
+        val newest = launch { f.repository.refresh() }
+        val newestCallback = withTimeout(3_000) { f.client.heldOwnershipQueries.receive() }
+        val unverified = PremiumRestoreResult.Failure(PremiumPurchaseError.ConnectionUnavailable)
+
+        middleCallback.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.OK), emptyList())
+        assertEquals(unverified, withTimeout(3_000) { middle.await() })
+        oldestCallback.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.OK),
+            listOf(purchase(token = "token", pending = pending)))
+        val oldestResult = withTimeout(3_000) { oldest.await() }
+
+        assertTrue(newest.isActive)
+        assertEquals(!pending, f.repository.isPro.first())
+        assertEquals(pending, f.repository.checkoutBlocked.value)
+        assertEquals(if (pending) unverified else PremiumRestoreResult.Restored, oldestResult)
+        f.idle()
+        assertEquals(if (pending) emptyList<String>() else listOf("token"), f.client.tokens.toList())
+
+        newestCallback.onQueryPurchasesResponse(result(BillingClient.BillingResponseCode.NETWORK_ERROR), emptyList())
+        withTimeout(3_000) { newest.join() }
+        assertFalse(f.repository.isPro.first())
+        assertFalse(f.repository.checkoutBlocked.value)
+    }
+
     private suspend fun assertPendingSurvivesFailedRefresh(failFirst: Boolean) = coroutineScope {
         val f = fixture()
         f.idle()

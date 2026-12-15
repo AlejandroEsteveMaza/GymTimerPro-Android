@@ -423,17 +423,23 @@ class BillingPremiumStateRepository internal constructor(
     private suspend fun finishOwnershipQuery(queryRevision: Long, response: List<Purchase>?): Boolean? =
         reconciliationMutex.withLock {
             inFlightOwnership -= queryRevision
-            val observation = listOfNotNull(response?.let { queryRevision to it }, deferredAbsence)
+            val current = response?.let { queryRevision to it }
+            val newest = listOfNotNull(current, deferredAbsence)
                 .maxByOrNull { it.first } ?: return@withLock null
-            val (revision, purchases) = observation
-            deferredAbsence = null
+            // A newer absence that still has to wait cannot suppress actionable
+            // ownership or pending evidence. Keep it for when newer queries finish.
+            val olderWhileWaiting = current?.takeIf {
+                it.first < newest.first && inFlightOwnership.any { revision -> revision > newest.first }
+            }
+            val (revision, purchases) = olderWhileWaiting ?: newest
+            deferredAbsence = newest.takeIf { olderWhileWaiting != null }
             if (revision < appliedOwnershipRevision) return@withLock null
             val activePremiumPurchases = purchases.filter { it.isConfirmedPremium() }
             val hasPro = activePremiumPurchases.isNotEmpty()
             val hasPending = purchases.any { it.isPendingPremium() }
             // Defer absence while a newer query is in flight, not after it fails.
             if (!hasPro && inFlightOwnership.any { it > revision }) {
-                deferredAbsence = observation
+                deferredAbsence = newest
                 // Pending is evidence for blocking another checkout, not for revoking Pro.
                 if (hasPending) applyCheckoutOwnership(revision, hasPending = true, hasPro = false)
                 return@withLock null
